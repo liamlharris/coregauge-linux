@@ -18,6 +18,7 @@ Lightweight contract (the background-monitor promise):
 
 import math
 import os
+import socket
 import sys
 import threading
 import time
