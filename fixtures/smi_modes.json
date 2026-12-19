@@ -1,0 +1,22 @@
+{
+  "modern": [
+    "ok",
+    "busy",
+    "invalid",
+    "timeout"
+  ],
+  "legacy": [
+    "ok",
+    "busy",
+    "invalid",
+    "timeout"
+  ],
+  "power": [
+    "ok",
+    "busy",
+    "invalid",
+    "timeout",
+    "na"
+  ],
+  "max_spawns_per_cycle": 1.2
+}

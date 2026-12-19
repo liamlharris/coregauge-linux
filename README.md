@@ -1,0 +1,215 @@
+<p align="center">
+  <img src="Assets/Logo/coregauge-logo-transparent-256.png" alt="CoreGauge" width="128" height="128" />
+</p>
+
+# CoreGauge agent — Linux
+
+LAN-reachable PC stats + process/power control agent for [CoreGauge](https://coregauge.app). Wire-compatible
+(port-for-port) with the Windows CoreGauge agent: same endpoints, same JSON
+shapes, same auth, same audit trail — per `PROTOCOL.md` (v1). Point any
+CoreGauge client (Windows app, Mac app, phone) at a Linux box and
+it just works.
+
+**Zero dependencies.** Pure Python 3.9+ stdlib. No psutil, no pip, no
+third-party anything — it reads `/proc`, `/sys`, and (when present)
+`nvidia-smi` directly.
+
+## GUI client (Linux desktop)
+
+`gui/` is a lightweight GTK3 client for this agent, visually matching the
+iOS/Mac/Windows CoreGauge app (same theme tokens, same layout language). The GUI keeps the same
+zero-pip spirit — system `python3` + PyGObject/GTK3 only:
+
+```bash
+python3 gui/pulse_gui.py                          # last PC from Setup,
+                                                  # or a local agent, or loopback
+python3 gui/pulse_gui.py --host 192.168.1.100 --port 8770 --token <tok>
+python3 gui/pulse_gui.py --setup                  # open Setup directly
+python3 gui/pulse_gui.py --start-minimized        # start hidden in system tray
+```
+
+- **System tray** — lives in the taskbar/notification area (`AppIndicator3` /
+  `Gtk.StatusIcon`); closing the window hides to tray and pauses polling,
+  left-click/menu toggles the window, Quit exits cleanly (`--no-tray` disables).
+- **Setup dialog** — host/port/token, Test connection, Scan LAN (:8770
+  sweep), this-PC agent panel, poll interval, Dark/Light, launch-at-login.
+  Persists to `~/.config/coregauge/config.json` (`chmod 600`, reads legacy `~/.config/pulse-gui/config.json`).
+- **Lightweight** — polling pauses completely while the window is
+  iconified (verified: zero fetches while paused, immediate resume).
+  Measured here: GUI ~76 MB RSS, ~0.4% CPU at the default 3 s poll. The
+  agent is a separate process and keeps its own idle discipline (see
+  *Lightweight by design* below).
+- **Headless modes** (never import GTK): `--smoke` (PROTOCOL.md v1
+  check), `--scan` (LAN discovery), `--poll-only` (heartbeat log).
+- **Debug screenshots**: `--screenshot PATH --shot-delay N --shot-exit`
+  with `--tab dashboard|processes|power`, `--setup`, `--theme light`.
+
+## View this PC from your phone
+
+The agent is what the iOS/Windows/Mac apps connect to — your Linux PC
+becomes a first-class monitored host:
+
+1. `./install.sh` — installs and starts the agent service (starts at boot,
+   no login needed; token generated fresh into `config.json`).
+2. If a firewall is active (ufw/firewalld), the installer prints the exact
+   one-line command to allow the port (e.g. `sudo ufw allow 8770/tcp`).
+   This is the #1 reason a phone can't connect — the agent itself is fine.
+3. On the phone: **CoreGauge app → settings → Host = the LAN address the
+   installer printed, Port = 8770, Token = the `token` value from
+   `config.json`**. The GUI's Setup → "This PC — agent" panel shows all
+   three with copy buttons (and a Show/Hide toggle for the token).
+4. Test first in the phone's browser: `http://<lan-ip>:8770/health`
+   should show `{"ok": true, ...}`.
+
+The agent also prints the phone steps + firewall hint on every startup
+(service logs: `journalctl --user -u pulse-agent.service`).
+
+## Theming (cross-platform)
+
+The design language is defined once in [`theme.json`](theme.json) and
+propagated to iOS / Windows / Linux with `tools/emit_theme.py` +
+`tools/check_theme.py` (drift gate). Workflow: [THEMING.md](THEMING.md).
+
+## What it reads (and what it deliberately does NOT)
+
+| Metric | Source | Notes |
+|---|---|---|
+| CPU usage % | `/proc/stat` deltas | whole-host, between samples |
+| CPU temp | `/sys/class/hwmon/*/temp*_input` (k10temp/coretemp/etc.) | `null` when absent |
+| CPU clock | `/proc/cpuinfo` MHz fields | `null` on some ARM/cloud |
+| Memory | `/proc/meminfo` | used = total − available (psutil semantics) |
+| Disk IO MB/s | `/proc/diskstats` | whole devices only (sd*, nvme*, vd*, xvd*, mmcblk*, dm-*, md*); partitions/loop/ram excluded to avoid double-count |
+| Disk used/total | `statvfs("/")` | Linux counterpart of Windows `C:\` volume |
+| Net KB/s | `/proc/net/dev` | sums all non-loopback interfaces |
+| Process list | `/proc/<pid>/{stat,statm,cmdline}` | top-N by CPU/mem; name = `comm` (15-char kernel limit), `isSystem` via uid/ppid rules |
+| GPU | `nvidia-smi` subprocess, cached 2 s | `null` when no NVIDIA GPU; per-process GPU fields stay `null` (PDH-equivalent not available) |
+| Uptime | `/proc/uptime` | |
+
+**Not read / not done:** no WMI, no PDH counters, no registry, no event
+log, no SMART scans, no filesystem walks beyond `/proc`, no polling of
+anything when no client is connected (see below).
+
+## Lightweight by design
+
+- **Sampler period discipline:** one collect per `sampleIntervalSeconds`
+  (default 1.0 s). If a collect overruns, the next tick runs immediately —
+  the loop never busy-waits and never drifts into a tighter period.
+- **Idle mode:** with no client connected for `liveWindowSeconds`, the
+  agent drops to lazy refresh (`idleUpdateSeconds`, default 60 s) —
+  near-zero CPU when nobody is watching.
+- **Process enumeration cost:** a full collect is a few ms on a
+  ~300-process box (`/proc` reads only; no subprocesses except cached
+  `nvidia-smi`).
+- **Footprint:** single Python process, typically ~30–50 MB RSS, ~0% CPU
+  idle / ~1–3% CPU while actively sampled at 1 Hz.
+- **Measured (WSL2, 16-core, RTX GPU passthrough, 2026-12-14):**
+  steady-state collect 2.6–2.8 ms; GPU-refresh collect ~270–300 ms wall
+  (nvidia-smi subprocess waits, cached every 2 s — raise
+  `gpuProcIntervalSeconds` to cut this); agent RSS ~27 MB.
+  Reproduce with `python3 tools/perf_collect.py`.
+- **Log rotation:** `agent.log` caps at 2 MB, one `.1` backup; audit lines
+  for every sensitive action (401s, kills, denials, power).
+
+## Install (systemd user service, no root)
+
+```bash
+./install.sh              # install + enable + start; token generated on first run
+./install.sh --uninstall  # remove service (config/logs kept)
+```
+
+Manual run instead:
+
+```bash
+python3 agent.py            # foreground; or:
+python3 supervise_agent.py  # auto-restarts agent.py if it crashes
+```
+
+First run prints the LAN URL and writes the token into `config.json`
+(`chmod 600`). Clients send it as the `X-Pulse-Token` header.
+
+## Config (`config.json`, next to agent.py)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `port` | 8770 | listen port (0.0.0.0) |
+| `bindHost` | `"0.0.0.0"` | listen address |
+| `token` | generated | auth token (uuid4 hex) |
+| `enableKill` | true | allow `/processes/kill` |
+| `enablePower` | true | allow `/power` |
+| `powerDelaySeconds` | 10 | shutdown/restart delay |
+| `sampleIntervalSeconds` | 1.0 | sampler period |
+| `processListCap` | 100 | processes in snapshot |
+| `topPerMetric` | 60 | per-metric top-N prefilter |
+| `liveWindowSeconds` | 10.0 | client-active window → 1 Hz mode |
+| `idleUpdateSeconds` | 60.0 | quiet-mode refresh ceiling |
+| `gpuProcIntervalSeconds` | 2.0 | per-process GPU stats (nvidia-smi compute-apps + pmon) refresh; raise to 5–10 on laptops — these two subprocesses are the dominant recurring wall cost on GPU boxes (~150–300 ms/cycle measured) |
+
+`PULSE_GPU_PROC=0` in the environment disables the per-process GPU
+subprocesses entirely (lean mode; the fields stay null, which PROTOCOL.md
+allows). The GPU object itself (one cheap `nvidia-smi --query-gpu` every
+2 s) keeps working.
+
+Corrupt/unreadable `config.json` is never overwritten (it may hold your
+token): the agent falls back to in-memory defaults and logs it.
+
+## Security model
+
+- Token auth on every route except `/health` (constant-time compare).
+- Kill guards: never pid ≤ 4, never the agent itself, never its
+  supervision chain (parent pid + any cmdline naming `supervise_agent.py`),
+  never kernel threads, never a 57-name system denylist (systemd family,
+  sshd, polkitd, display managers, ...). Duplicate/racing kills of one pid
+  resolve to exactly one 200 via a start-ticks registry.
+- Power actions schedule via `systemd-run --on-active` (survives agent
+  restarts; cancel = stop the transient unit) with a detached
+  `sleep`+`shutdown` fallback when systemd-run is unavailable. Cancel state
+  persists in `power_state.json` so a restarted agent can still cancel a
+  pending fallback sleeper.
+- Everything sensitive lands in `agent.log` with the client IP.
+
+## Tests (all stdlib + psutil as ground truth only)
+
+```bash
+python3 test_config_sanitize.py    # config hardening (unit)
+python3 test_log_rotation.py       # log rotation semantics (unit)
+python3 test_sampler_period.py     # period discipline (unit)
+python3 test_wire_shapes.py        # exact wire schema, isolated instance
+python3 test_kill_edge.py          # kill guard edges, isolated instance
+python3 test_kill_race.py          # concurrent-kill races, isolated
+python3 test_audit_log.py          # audit trail, isolated instance
+python3 test_verb_framing.py       # HTTP verb/keep-alive abuse
+python3 test_adversarial*.py       # hostile framing batteries
+python3 test_supervisor.py         # supervisor stop-path (+ --restart)
+# live-agent batteries (start `python3 agent.py` on :8770 first):
+python3 test_smoke.py
+python3 test_conformance.py        # PROTOCOL.md v1 conformance
+python3 test_snapshot_accuracy.py  # values vs psutil/proc ground truth
+python3 test_stress.py             # load + races against :8770
+python3 test_soak.py               # long-run stability (slow)
+```
+
+`test_*.py` batteries that spawn isolated agents copy `agent.py` into a
+temp dir and pick their own port; none of them can touch a real power
+action (the power endpoint is only ever called with `action="cancel"` in
+tests, and `PULSE_SHUTDOWN_BIN`/`PULSE_SYSTEMD_RUN_BIN`/`PULSE_SYSTEMCTL_BIN`
+env hooks point it at stubs).
+
+Groups + persistence: `./run_tests.sh [unit|isolated|live|supervisor|soak|all]`
+(`live` also takes one battery name: `run_tests.sh live smoke`). Logs persist
+to `test-results/` on the repo dir — /tmp dies with WSL VM recycling, and
+recycling kills detached background runs, so keep long groups in the
+foreground. Status 2026-12-14: ALL GREEN on WSL Ubuntu 26.04 / Python 3.14.4
+(unit 43, supervisor 5, isolated 193, live smoke+conformance 86+stress+
+snapshot_accuracy 18, soak 300 s).
+
+## Differences from the Windows agent (intentional)
+
+- Stats come from `/proc` + `/sys` + `nvidia-smi` instead of psutil/PDH.
+  Per-process GPU utilization/memory are `null` (no PDH equivalent); the
+  GPU block itself works on any NVIDIA box with `nvidia-smi`.
+- `shutdown` only schedules in minutes natively, so second-granularity
+  delays go through `systemd-run --on-active` (fallback: detached sleeper).
+- Process names are the kernel's 15-char `comm` (Windows reports full
+  image names). The denylist accounts for truncated forms.
+- No Windows service manager: `supervise_agent.py` + a systemd user unit
+  (installed by `install.sh`) cover crash recovery and boot start.

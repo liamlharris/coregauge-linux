@@ -1,0 +1,12 @@
+# License (Pending Selection)
+
+A license has not yet been finalized for `coregauge-linux`. All rights are
+reserved until a license file is chosen and committed before making this
+repository public.
+
+**Recommended option:** GNU General Public License v3.0 (GPLv3) — keeps
+derivatives open-source, prevents closed-source commercial forks, and is
+friendly to Linux distributions and Flathub packaging.
+
+**Alternative:** MIT License — permissive, allows closed-source and commercial
+forks with attribution.

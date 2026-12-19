@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Secrets & local config — generated per-machine, never commit
+.env
+.env.*
+*.token
+config.json
+agent_id.json
+
+# Logs & runtime state
+*.log
+*.log.*
+*.stdout
+agent.log
+agent.log.1
+supervisor.log
+power_state.json
+history/
+.test_agent_pid
+
+# Test artifacts
+test-results/
+soak_result.txt
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

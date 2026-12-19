@@ -1,0 +1,105 @@
+{
+  "name": "CoreGauge design tokens",
+  "version": 1,
+  "source": "pulse-ios Pulse/Models/AppTheme.swift + Views/Components/DesignSystem.swift + Views/PowerView.swift (single source of truth for all platforms)",
+  "schemes": {
+    "dark": {
+      "background": "#000000",
+      "card": "#0E1015",
+      "cardBorder": "#202530",
+      "track": "#38455C",
+      "primaryText": "#F2F5FA",
+      "secondaryText": "#949FB8",
+      "cpuAccent": "#22D3EE",
+      "cpuAccent2": "#3B82F6",
+      "gpuAccent": "#A78BFA",
+      "gpuAccent2": "#E879F9",
+      "memoryAccent": "#34D399",
+      "diskAccent": "#FBBF24",
+      "networkAccent": "#F472B6",
+      "danger": "#F87171",
+      "warning": "#FBBF24",
+      "success": "#34D399",
+      "hot": "#F78C29"
+    },
+    "light": {
+      "background": "#F1F4F9",
+      "card": "#FFFFFF",
+      "cardBorder": "#E2E7EF",
+      "track": "#E7EBF2",
+      "primaryText": "#11151D",
+      "secondaryText": "#525C70",
+      "cpuAccent": "#0891B2",
+      "cpuAccent2": "#2563EB",
+      "gpuAccent": "#7C3AED",
+      "gpuAccent2": "#C026D3",
+      "memoryAccent": "#059669",
+      "diskAccent": "#D97706",
+      "networkAccent": "#DB2777",
+      "danger": "#B91C1C",
+      "warning": "#92400E",
+      "success": "#047857",
+      "hot": "#C2410C"
+    }
+  },
+  "components": {
+    "cardRadius": 20,
+    "cardPadding": 14,
+    "gridSpacing": 14,
+    "pagePadding": 16,
+    "ringSize": 118,
+    "ringWidth": 11,
+    "ringGlowOpacity": {
+      "dark": 0.55,
+      "light": 0.3
+    },
+    "sparklineHeight": 34,
+    "miniBarHeight": 6,
+    "pillOpacity": 0.14,
+    "historyLimit": 60,
+    "powerButtonRadius": 20,
+    "powerButtonA": [
+      "#FA8C29",
+      "#F5660F"
+    ],
+    "powerButtonB": [
+      "#F05252",
+      "#D92626"
+    ]
+  },
+  "thresholds": {
+    "temperature": [
+      {
+        "max": 55,
+        "token": "success"
+      },
+      {
+        "max": 72,
+        "token": "warning"
+      },
+      {
+        "max": 82,
+        "token": "hot"
+      }
+    ],
+    "temperatureDefault": "danger",
+    "usage": [
+      {
+        "max": 15,
+        "token": "secondaryText"
+      },
+      {
+        "max": 40,
+        "token": "memoryAccent"
+      },
+      {
+        "max": 70,
+        "token": "diskAccent"
+      }
+    ],
+    "usageDefault": "danger"
+  },
+  "typography": {
+    "family": "Cantarell, 'Noto Sans', 'DejaVu Sans', sans-serif"
+  }
+}

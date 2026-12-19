@@ -1,0 +1,2182 @@
+#!/usr/bin/env python3
+"""CoreGauge for Linux — GTK3 UI.
+
+Imported by pulse_gui.py only in GUI mode, so the headless modes
+(--smoke/--scan/--poll-only) never load GTK.
+
+The look is the iPhone app's look: same palette, same radii, same
+component geometry — all read at runtime from theme.json (the single
+source of truth shared by every Pulse platform; see tools/emit_theme.py).
+
+Lightweight contract (the background-monitor promise):
+  * polling lives in ONE deadline-based thread (pulse_core.Poller);
+  * the window iconified -> polling pauses completely (zero network,
+    ~zero CPU); de-iconified -> it resumes and polls immediately;
+  * the process list only rebuilds while its page is visible;
+  * no busy loops anywhere — sleeps until the next deadline.
+"""
+
+import math
+import os
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pulse_core as core  # noqa: E402
+
+import cairo  # noqa: E402  (pycairo — the DrawingArea contexts are cairo contexts)
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, Gtk, GLib, Pango  # noqa: E402
+
+NORMAL = Gtk.StateFlags.NORMAL
+_conn_state = {
+    "none": ("warning", "Not set"),
+    "connecting": ("warning", "Connecting"),
+    "connected": ("success", "Connected"),
+    "offline": ("danger", "Offline"),
+}
+
+
+# ------------------------------------------------------------------- CSS ----
+
+def _rgba(hexstr, alpha):
+    h = hexstr.lstrip("#")
+    return "rgba(%d, %d, %d, %s)" % (int(h[0:2], 16), int(h[2:4], 16),
+                                     int(h[4:6], 16), alpha)
+
+
+def _gdk_rgba(theme, scheme, token_key, alpha=1.0):
+    rgba = Gdk.RGBA()
+    rgba.parse(theme.color(scheme, token_key))
+    rgba.alpha = alpha
+    return rgba
+
+
+def build_css(theme, scheme):
+    """Generate the full GTK3 stylesheet from theme.json tokens."""
+    p = theme.palette(scheme)
+    comp = theme.comp()
+    fam = theme.data.get("typography", {}).get("family", "Sans")
+    r_card = comp.get("cardRadius", 20)
+    r_small = comp.get("cardRadiusSmall", 16)
+    pad = comp.get("cardPadding", 14)
+    r_pow = comp.get("powerButtonRadius", 20)
+    pa = comp.get("powerButtonA", ["#FA8C29", "#F5660F"])
+    pb = comp.get("powerButtonB", ["#F05252", "#D92626"])
+    return f"""
+    window {{ background-color: {p['background']}; }}
+    * {{ font-family: {fam}; }}
+    .app-root button {{
+        background-image: none; background-color: transparent;
+        border: none; box-shadow: none; text-shadow: none; outline: none;
+    }}
+    .card {{
+        background-color: {p['card']};
+        border: 1px solid {p['cardBorder']};
+        border-radius: {r_card}px; padding: {pad}px;
+    }}
+    .card-title {{ font-size: 12px; font-weight: 700; color: {p['primaryText']}; }}
+    .value {{ font-size: 19px; font-weight: 800; color: {p['primaryText']}; }}
+    .detail {{ font-size: 11px; color: {p['secondaryText']}; }}
+    .caption {{ font-size: 11px; color: {p['secondaryText']}; }}
+    .app-root .btn {{
+        background-color: {p['card']}; border: 1px solid {p['cardBorder']};
+        border-radius: 10px; padding: 6px 12px;
+        color: {p['primaryText']}; font-size: 12px; font-weight: 600;
+    }}
+    .app-root .btn:hover {{ border-color: {p['track']}; }}
+    .app-root .btn-accent {{ color: {p['cpuAccent']}; }}
+    .app-root .seg button {{
+        border-radius: 999px; padding: 5px 14px;
+        color: {p['secondaryText']}; font-size: 12px; font-weight: 600;
+    }}
+    .app-root .seg button:checked {{
+        background-color: {p['track']}; color: {p['primaryText']};
+    }}
+    .pill {{ border-radius: 999px; padding: 3px 8px; font-size: 10px; font-weight: 700; }}
+    .conn-pill {{ border-radius: 999px; padding: 3px 9px; }}
+    .conn-dot {{ min-width: 7px; min-height: 7px; border-radius: 999px; }}
+    .conn-text {{ font-size: 10px; font-weight: 600; }}
+    .stale {{ background-color: {_rgba(p['danger'], 0.12)}; border-radius: 14px; padding: 12px; }}
+    .stale-title {{ font-size: 11px; font-weight: 700; color: {p['primaryText']}; }}
+    .stale-err {{ font-size: 11px; color: {p['secondaryText']}; }}
+    .proc {{
+        background-color: {p['card']}; border: 1px solid {p['cardBorder']};
+        border-radius: {r_small}px; padding: 12px;
+    }}
+    .proc-name {{ font-size: 13px; font-weight: 600; color: {p['primaryText']}; }}
+    .sys-badge {{
+        background-color: {p['track']}; color: {p['secondaryText']};
+        border-radius: 999px; padding: 1px 5px; font-size: 9px; font-weight: 700;
+    }}
+    .metric {{ font-size: 13px; font-weight: 700; }}
+    .badge {{
+        min-width: 38px; min-height: 38px; border-radius: 999px;
+        font-size: 13px; font-weight: 700;
+    }}
+    .toast {{
+        background-color: {p['card']}; border: 1px solid {p['cardBorder']};
+        border-radius: 999px; padding: 8px 16px;
+        font-size: 12px; font-weight: 600;
+    }}
+    .app-root .power-restart {{
+        background-image: linear-gradient(to bottom right, {pa[0]}, {pa[1]});
+        color: white; border-radius: {r_pow}px; padding: 14px;
+        font-size: 14px; font-weight: 700;
+    }}
+    .app-root .power-shutdown {{
+        background-image: linear-gradient(to bottom right, {pb[0]}, {pb[1]});
+        color: white; border-radius: {r_pow}px; padding: 14px;
+        font-size: 14px; font-weight: 700;
+    }}
+    .count-big {{ font-size: 30px; font-weight: 800; color: {p['primaryText']}; }}
+    .app-root .cancel-btn {{
+        color: {p['cpuAccent2']}; font-weight: 700; font-size: 12px;
+    }}
+    .dimmed {{ opacity: 0.6; }}
+    entry {{
+        background-color: {p['card']}; border: 1px solid {p['cardBorder']};
+        border-radius: 10px; padding: 7px 10px;
+        color: {p['primaryText']}; font-size: 12px;
+    }}
+    entry:focus {{ border-color: {p['cpuAccent']}; }}
+    entry selection {{ background-color: {p['cpuAccent']}; color: {p['background']}; }}
+    dialog button {{
+        background-color: {p['card']}; border: 1px solid {p['cardBorder']};
+        border-radius: 8px; padding: 6px 12px; color: {p['primaryText']};
+    }}
+    menu {{ background-color: {p['card']}; }}
+    menuitem {{ color: {p['primaryText']}; font-size: 12px; }}
+    menuitem:hover {{ background-color: {p['track']}; }}
+    scrollbar {{ background-color: transparent; }}
+    scrollbar slider {{
+        background-color: {p['track']}; border-radius: 999px; min-width: 7px;
+    }}
+    """
+
+
+# ------------------------------------------------------------- draw widgets ----
+
+def _rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+class UsageRing(Gtk.DrawingArea):
+    """The iOS UsageRing: track circle + round-capped gradient arc with a
+    soft glow, percent + caption centred. Geometry from theme.json."""
+
+    def __init__(self, theme, scheme, accent_token, accent2_token,
+                 size=None, line_width=None):
+        super().__init__()
+        comp = theme.comp()
+        self._size = size or comp.get("ringSize", 118)
+        self._line = line_width or comp.get("ringWidth", 11)
+        self.set_size_request(self._size, self._size)
+        self._theme = theme
+        self._scheme = scheme
+        self._accent = accent_token
+        self._accent2 = accent2_token
+        self.value = 0.0
+        self.caption = "usage"
+        self.connect("draw", self._draw)
+
+    def set_ring(self, value, caption=None):
+        self.value = value
+        if caption is not None:
+            self.caption = caption
+        self.queue_draw()
+
+    def _draw(self, widget, cr):
+        t, scheme = self._theme, self._scheme
+        s, lw = self._size, self._line
+        c = s / 2.0
+        rad = (s - lw) / 2.0
+        # track
+        cr.set_source_rgb(*t.rgb01(scheme, "track"))
+        cr.set_line_width(lw)
+        cr.arc(c, c, rad, 0, 2 * math.pi)
+        cr.stroke()
+        frac = max(0.0, min(100.0, self.value)) / 100.0
+        if frac > 0.002:
+            start = -math.pi / 2
+            stop = start + 2 * math.pi * frac
+            glow = t.comp().get("ringGlowOpacity", {}).get(scheme, 0.4)
+            # glow pass (soft accent halo under the arc)
+            cr.save()
+            cr.set_line_width(lw)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.arc(c, c, rad, start, stop)
+            cr.set_source_rgba(*t.rgb01(scheme, self._accent), glow)
+            cr.stroke()
+            cr.restore()
+            # crisp pass: linear gradient topLeading -> bottomTrailing
+            grad = cairo.LinearGradient(0, 0, s, s)
+            grad.add_color_stop_rgb(0, *t.rgb01(scheme, self._accent2))
+            grad.add_color_stop_rgb(1, *t.rgb01(scheme, self._accent))
+            cr.set_source(grad)
+            cr.set_line_width(lw)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.arc(c, c, rad, start, stop)
+            cr.stroke()
+        fam = t.font_family()
+        # percent (title, bold, rounded in the iOS original)
+        cr.select_font_face(fam, cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(s * 0.165)
+        txt = core.fmt_percent(self.value)
+        ext = cr.text_extents(txt)
+        cr.set_source_rgb(*t.rgb01(scheme, "primaryText"))
+        cr.move_to(c - ext.width / 2.0 - ext.x_bearing, c - 3.0)
+        cr.show_text(txt)
+        # caption (caption2, semibold, secondary)
+        cr.select_font_face(fam, cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(s * 0.082)
+        ext2 = cr.text_extents(self.caption)
+        cr.set_source_rgb(*t.rgb01(scheme, "secondaryText"))
+        cr.move_to(c - ext2.width / 2.0 - ext2.x_bearing, c + s * 0.135)
+        cr.show_text(self.caption)
+        return False
+
+
+class Sparkline(Gtk.DrawingArea):
+    """The iOS Sparkline: 0-100 scale so a quiet PC looks quiet, gradient
+    fill under a round-capped polyline."""
+
+    def __init__(self, theme, scheme, color_token, height=None):
+        super().__init__()
+        h = height or theme.comp().get("sparklineHeight", 26)
+        self.set_size_request(-1, h)
+        self._h = h
+        self._theme = theme
+        self._scheme = scheme
+        self._tok = color_token
+        self.values = deque(maxlen=theme.comp().get("historyLimit", 60))
+        self.connect("draw", self._draw)
+
+    def push(self, value):
+        self.values.append(max(0.0, min(100.0, value)))
+        self.queue_draw()
+
+    def _draw(self, widget, cr):
+        vals = list(self.values)
+        if len(vals) < 2:
+            return False
+        w = widget.get_allocated_width()
+        h = self._h
+        n = len(vals)
+        pts = [(w * i / (n - 1), h - (v / 100.0) * (h - 3) - 1.5)
+               for i, v in enumerate(vals)]
+        rgb = self._theme.rgb01(self._scheme, self._tok)
+        # gradient fill (0.25 -> 0.02 top to bottom, like the iOS Canvas)
+        cr.move_to(*pts[0])
+        for pt in pts[1:]:
+            cr.line_to(*pt)
+        cr.line_to(w, h)
+        cr.line_to(0, h)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, 0, 0, h)
+        grad.add_color_stop_rgba(0, *rgb, 0.25)
+        grad.add_color_stop_rgba(1, *rgb, 0.02)
+        cr.set_source(grad)
+        cr.fill()
+        # line
+        cr.move_to(*pts[0])
+        for pt in pts[1:]:
+            cr.line_to(*pt)
+        cr.set_source_rgb(*rgb)
+        cr.set_line_width(1.6)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+        return False
+
+
+class MiniBar(Gtk.DrawingArea):
+    """The iOS MiniBar: 6 px capsule track with a proportional fill."""
+
+    def __init__(self, theme, scheme, color_token="cpuAccent"):
+        super().__init__()
+        h = theme.comp().get("miniBarHeight", 6)
+        self.set_size_request(-1, h)
+        self._h = h
+        self._theme = theme
+        self._scheme = scheme
+        self._tok = color_token
+        self.value = 0.0
+        self.connect("draw", self._draw)
+
+    def set_bar(self, value, token_key=None):
+        self.value = max(0.0, min(100.0, value))
+        if token_key:
+            self._tok = token_key
+        self.queue_draw()
+
+    def _draw(self, widget, cr):
+        w = widget.get_allocated_width()
+        h = self._h
+        _rounded_rect(cr, 0, 0, w, h, h / 2.0)
+        cr.set_source_rgb(*self._theme.rgb01(self._scheme, "track"))
+        cr.fill()
+        fw = w * self.value / 100.0
+        if fw > 0.5:
+            _rounded_rect(cr, 0, 0, max(fw, h), h, h / 2.0)
+            cr.set_source_rgb(*self._theme.rgb01(self._scheme, self._tok))
+            cr.fill()
+        return False
+
+
+# ------------------------------------------------------------------- UI ----
+
+class PulseUI:
+    def __init__(self, args, theme):
+        self.args = args
+        self.theme = theme
+        self.cfg = core.load_config()
+        # CLI seed overrides (this run only, like the Mac app's launch args)
+        if args.host:
+            self.cfg["host"] = args.host.strip()
+        if args.port:
+            self.cfg["port"] = int(args.port)
+        if args.token is not None:
+            self.cfg["token"] = args.token
+        if args.interval:
+            self.cfg["interval"] = float(args.interval)
+        if args.theme in ("dark", "light"):
+            self.cfg["theme"] = args.theme
+        self.scheme = "light" if self.cfg.get("theme") == "light" else "dark"
+
+        self.snap = None
+        self.state = "none"          # none | connecting | connected | offline
+        self.last_updated = None
+        self.sort = self.cfg.get("sort", "cpu")
+        if self.sort not in ("cpu", "memory", "gpu"):
+            self.sort = "cpu"
+        self.query = ""
+        self._pend = None
+        self._pend_src = None
+        self._toast_src = None
+        self._dlg = None
+        self._conn_pills = []
+        self._stale_banners = []
+        self._proc_key = None
+        self._css_provider = None
+        self._set = {}               # settings-dialog field refs
+        self._update_info = None
+        self._update_status_lbl = None
+        self._update_check_btn = None
+        self._tray = None
+        self._tray_available = False
+        self._quitting = False
+
+        self._build_window()
+        self._apply_css()
+        self._build_header()
+        self._build_tabs()
+        self._build_dashboard()
+        self._build_processes()
+        self._build_power()
+        self._build_toast()
+        if not getattr(self.args, "no_tray", False):
+            self._build_tray()
+
+        self.poller = core.Poller(
+            get_target=self._poll_target,
+            fetch=self._poll_fetch,
+            on_snapshot=lambda s: GLib.idle_add(self._on_snapshot, s),
+            on_error=lambda e: GLib.idle_add(self._on_error, e),
+            get_interval=lambda: float(self.cfg.get("interval", 3.0)),
+        )
+        self.poller.start()
+
+        self.win.connect("delete-event", self._on_delete_event)
+        self.win.connect("destroy", self._on_destroy)
+        self.win.connect("window-state-event", self._on_window_state)
+        self.win.show_all()
+        # show_all() reveals EVERYTHING — re-hide the conditional pieces
+        self._refresh_visibility()
+        self._set_conn(self.state)
+        self._set_stale(False)
+        self.toast_box.hide()
+        self.pend_card.hide()
+        self.gpu_note.hide()
+        self.no_procs_label.hide()
+        self.power_note.hide()
+        if self.state != "connected":
+            self.power_note.show()
+
+        tab = getattr(self.args, "tab", None)
+        if tab in ("processes", "power"):
+            labels = {"processes": "Processes", "power": "Power"}
+            self.stack.set_visible_child_name(tab)
+            bar = self._find_seg_bar()
+            if bar:
+                for btn in bar.get_children():
+                    if (isinstance(btn, Gtk.ToggleButton)
+                            and btn.get_label() == labels[tab]):
+                        btn.set_active(True)
+
+        if self.args.setup:
+            GLib.idle_add(self._open_settings)
+        if self.args.screenshot:
+            GLib.timeout_add(int(self.args.shot_delay * 1000), self._take_shot)
+        if self.cfg.get("host"):
+            self.state = "connecting"
+            self._set_conn("connecting")
+            self.poller.poll_now()
+        if (core.is_update_check_due(self.cfg)
+                and os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower()
+                in ("", "0", "false", "no")):
+            self._start_update_check(manual=False)
+        if getattr(self.args, "start_minimized", False) and self._tray_available:
+            self.win.hide()
+            self.poller.pause()
+
+    # ------------------------------------------------------------ shell ----
+
+    def _build_window(self):
+        self.win = Gtk.Window()
+        self.win.set_title("CoreGauge")
+        self.win.set_default_size(560, 820)
+        self.win.set_size_request(340, 480)
+        self.win.get_style_context().add_class("app-root")
+        self._layout_mode = None
+        self.win.connect("configure-event", self._on_win_configure)
+        icon_path = os.path.join(core.HERE, "icon.png")
+        if os.path.isfile(icon_path):
+            try:
+                from gi.repository import GdkPixbuf
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_size(icon_path, 64, 64)
+                self.win.set_icon_list([pb])
+            except Exception:
+                pass
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("root")
+        self.win.add(root)
+        self.root = root
+
+    def _apply_css(self):
+        screen = Gdk.Screen.get_default()
+        if self._css_provider is not None:
+            Gtk.StyleContext.remove_provider_for_screen(
+                screen, self._css_provider)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(build_css(self.theme, self.scheme).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+        self._css_provider = provider
+
+    def _build_header(self):
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_start(16)
+        header.set_margin_end(16)
+        header.set_margin_top(12)
+        header.set_margin_bottom(4)
+        self.conn_pill = self._make_conn_pill()
+        header.pack_start(self.conn_pill[0], False, False, 0)
+        self.pc_label = Gtk.Label(label="CoreGauge")
+        self.pc_label.get_style_context().add_class("card-title")
+        self.pc_label.set_ellipsize(Pango.EllipsizeMode.END)
+        header.pack_start(self.pc_label, False, False, 0)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        header.pack_start(spacer, True, True, 0)
+        self.update_btn = Gtk.Button(label="")
+        self.update_btn.get_style_context().add_class("btn")
+        self.update_btn.get_style_context().add_class("btn-accent")
+        self.update_btn.connect("clicked", self._on_open_update)
+        self.update_btn.set_no_show_all(True)
+        self.update_btn.hide()
+        header.pack_start(self.update_btn, False, False, 0)
+        setup_btn = Gtk.Button(label="Setup")
+        setup_btn.get_style_context().add_class("btn")
+        setup_btn.connect("clicked", lambda b: self._open_settings())
+        header.pack_start(setup_btn, False, False, 0)
+        self.root.pack_start(header, False, False, 0)
+
+    def _build_tabs(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.set_halign(Gtk.Align.CENTER)
+        bar.set_margin_top(4)
+        bar.set_margin_bottom(8)
+        bar.get_style_context().add_class("seg")
+        self.stack = Gtk.Stack()
+        self.stack.set_vexpand(True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        tabs = [("dashboard", "Dashboard"), ("processes", "Processes"),
+                ("power", "Power")]
+        self._make_seg(bar, tabs, self._on_tab, active_key="dashboard")
+        self.root.pack_start(bar, False, False, 0)
+        self._overlay = Gtk.Overlay()
+        self._overlay.add(self.stack)
+        self.root.pack_start(self._overlay, True, True, 0)
+
+    def _on_win_configure(self, widget, event):
+        self._apply_layout(event.width)
+        return False
+
+    def _apply_layout(self, width):
+        if not hasattr(self, "gauge_grid"):
+            return
+        side = max(16, (width - 920) // 2)
+        self.dash_page.set_margin_start(side)
+        self.dash_page.set_margin_end(side)
+        mode = "narrow" if width < 480 else ("wide" if width >= 720 else "medium")
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        for g in (self.gauge_grid, self.small_grid):
+            for child in g.get_children():
+                g.remove(child)
+        if mode == "wide":
+            self.gauge_grid.attach(self.cpu_card, 0, 0, 1, 1)
+            self.gauge_grid.attach(self.gpu_card, 1, 0, 1, 1)
+        else:
+            self.gauge_grid.attach(self.cpu_card, 0, 0, 1, 1)
+            self.gauge_grid.attach(self.gpu_card, 0, 1, 1, 1)
+        if mode == "narrow":
+            self.small_grid.attach(self.mem_card, 0, 0, 1, 1)
+            self.small_grid.attach(self.disk_card, 0, 1, 1, 1)
+            self.small_grid.attach(self.net_card, 0, 2, 1, 1)
+            self.small_grid.attach(self.upt_card, 0, 3, 1, 1)
+        else:
+            self.small_grid.attach(self.mem_card, 0, 0, 1, 1)
+            self.small_grid.attach(self.disk_card, 1, 0, 1, 1)
+            self.small_grid.attach(self.net_card, 0, 1, 1, 1)
+            self.small_grid.attach(self.upt_card, 1, 1, 1, 1)
+        self.gauge_grid.show_all()
+        self.small_grid.show_all()
+
+    def _on_tab(self, key):
+        self.stack.set_visible_child_name(key)
+        if key == "processes":
+            self._rebuild_proc_rows(force=True)
+
+    def _build_toast(self):
+        self.toast_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.toast_box.get_style_context().add_class("toast")
+        self.toast_box.set_halign(Gtk.Align.CENTER)
+        self.toast_box.set_valign(Gtk.Align.END)
+        self.toast_box.set_margin_bottom(14)
+        self.toast_lbl = Gtk.Label(label="")
+        self.toast_box.pack_start(self.toast_lbl, False, False, 0)
+        self.toast_box.hide()
+        self._overlay.add_overlay(self.toast_box)
+
+    # ------------------------------------------------------- small parts ----
+
+    def _make_conn_pill(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        box.get_style_context().add_class("conn-pill")
+        dot = Gtk.Box()
+        dot.get_style_context().add_class("conn-dot")
+        dot.set_valign(Gtk.Align.CENTER)
+        lbl = Gtk.Label(label="")
+        lbl.get_style_context().add_class("conn-text")
+        box.pack_start(dot, False, False, 0)
+        box.pack_start(lbl, False, False, 0)
+        pill = (box, dot, lbl)
+        self._conn_pills.append(pill)
+        return pill
+
+    def _set_conn(self, state):
+        self.state = state
+        tok_key, text = _conn_state.get(state, _conn_state["none"])
+        for box, dot, lbl in self._conn_pills:
+            box.override_background_color(
+                NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 0.13))
+            dot.override_background_color(
+                NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
+            lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
+            lbl.set_text(text)
+
+    def _make_temp_pill(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.get_style_context().add_class("pill")
+        lbl = Gtk.Label(label="n/a")
+        box.pack_start(lbl, False, False, 0)
+        return box, lbl
+
+    def _set_temp_pill(self, pill, value):
+        box, lbl = pill
+        if value is None:
+            tok_key, text = "secondaryText", "n/a"
+        else:
+            tok_key = self.theme.temp_token(value)
+            text = core.fmt_celsius(value)
+        box.override_background_color(
+            NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key,
+                              self.theme.comp().get("pillOpacity", 0.14)))
+        lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
+        lbl.set_text(text)
+
+    def _make_stale_banner(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.get_style_context().add_class("stale")
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="", xalign=0)
+        title.get_style_context().add_class("stale-title")
+        err = Gtk.Label(label="", xalign=0)
+        err.get_style_context().add_class("stale-err")
+        err.set_line_wrap(True)
+        vb.pack_start(title, False, False, 0)
+        vb.pack_start(err, False, False, 0)
+        box.pack_start(vb, True, True, 0)
+        banner = (box, title, err)
+        self._stale_banners.append(banner)
+        box.hide()
+        return banner
+
+    def _set_stale(self, show, error=None):
+        for box, title, err in self._stale_banners:
+            if show:
+                title.set_text(
+                    f"Not live · last update {self.last_updated or '?'}")
+                if error:
+                    err.set_text(error)
+                    err.show()
+                else:
+                    err.hide()
+                box.show()
+            else:
+                box.hide()
+
+    def _make_badge(self, letter, col_hex, alpha=0.15, size=38):
+        lbl = Gtk.Label(label=letter)
+        lbl.get_style_context().add_class("badge")
+        lbl.set_size_request(size, size)
+        lbl.set_halign(Gtk.Align.CENTER)
+        lbl.set_valign(Gtk.Align.CENTER)
+        rgba = Gdk.RGBA()
+        rgba.parse(col_hex)
+        rgba.alpha = alpha
+        lbl.override_background_color(NORMAL, rgba)
+        fg = Gdk.RGBA()
+        fg.parse(col_hex)
+        fg.alpha = 1.0
+        lbl.override_color(NORMAL, fg)
+        return lbl
+
+    def _card(self, orientation=Gtk.Orientation.VERTICAL, spacing=6):
+        box = Gtk.Box(orientation=orientation, spacing=spacing)
+        box.get_style_context().add_class("card")
+        return box
+
+    def _label(self, text, cls="detail", xalign=0):
+        lbl = Gtk.Label(label=text, xalign=xalign)
+        lbl.get_style_context().add_class(cls)
+        return lbl
+
+    # -------------------------------------------------------- dashboard ----
+
+    def _build_dashboard(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        page.set_margin_top(4)
+        page.set_margin_bottom(16)
+        scroll.add(page)
+        self.stack.add_named(scroll, "dashboard")
+
+        self.dash_stale = self._make_stale_banner()
+        page.pack_start(self.dash_stale[0], False, False, 0)
+
+        # connect-your-PC card (no host configured yet)
+        self.connect_card = Gtk.EventBox()
+        cc_inner = self._card(Gtk.Orientation.HORIZONTAL, spacing=12)
+        cc_icon = self._make_badge("\u21e9", self.theme.color(self.scheme, "cpuAccent"),
+                                   alpha=0.15, size=38)
+        cc_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        cc_title = self._label("Connect your PC", "card-title")
+        cc_msg = self._label(
+            "No PC configured yet. Set one up — or start the local agent — "
+            "to see live stats.", "detail")
+        cc_msg.set_line_wrap(True)
+        cc_vb.pack_start(cc_title, False, False, 0)
+        cc_vb.pack_start(cc_msg, False, False, 0)
+        cc_inner.pack_start(cc_icon, False, False, 0)
+        cc_inner.pack_start(cc_vb, True, True, 0)
+        self.connect_card.add(cc_inner)
+        self.connect_card.connect("button-press-event",
+                                  lambda w, e: self._open_settings())
+        page.pack_start(self.connect_card, False, False, 0)
+
+        # placeholder (connecting / can't connect)
+        self.placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.placeholder.set_margin_top(24)
+        self.ph_label = self._label("Connecting\u2026", "card-title", xalign=0.5)
+        self.ph_label.set_halign(Gtk.Align.CENTER)
+        self.placeholder.pack_start(self.ph_label, False, False, 0)
+        self.ph_btn = Gtk.Button(label="Connection settings")
+        self.ph_btn.get_style_context().add_class("btn")
+        self.ph_btn.set_halign(Gtk.Align.CENTER)
+        self.ph_btn.connect("clicked", lambda b: self._open_settings())
+        self.placeholder.pack_start(self.ph_btn, False, False, 0)
+        self.placeholder.hide()
+        page.pack_start(self.placeholder, False, False, 0)
+
+        # live content
+        self.dash_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.pack_start(self.dash_content, False, False, 0)
+
+        # CPU & GPU cards in responsive homogeneous grid
+        self.ring_cpu = UsageRing(self.theme, self.scheme, "cpuAccent", "cpuAccent2")
+        self.temp_cpu = self._make_temp_pill()
+        self.cpu_detail = self._label("\u2014", "detail")
+        self.cpu_detail.set_ellipsize(Pango.EllipsizeMode.END)
+        self.spark_cpu = Sparkline(self.theme, self.scheme, "cpuAccent")
+        self.cpu_card = self._card(spacing=10)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        info.set_valign(Gtk.Align.CENTER)
+        titlerow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        titlerow.pack_start(self._label("CPU", "card-title"), False, False, 0)
+        titlerow.pack_start(self.temp_cpu[0], False, False, 0)
+        info.pack_start(titlerow, False, False, 0)
+        info.pack_start(self.cpu_detail, False, False, 0)
+        row.pack_start(self.ring_cpu, False, False, 0)
+        row.pack_start(info, True, True, 0)
+        self.cpu_card.pack_start(row, False, False, 0)
+        self.cpu_card.pack_start(self.spark_cpu, False, False, 0)
+
+        self.ring_gpu = UsageRing(self.theme, self.scheme, "gpuAccent", "gpuAccent2")
+        self.temp_gpu = self._make_temp_pill()
+        self.gpu_name = self._label("No GPU sensor", "detail")
+        self.gpu_name.set_ellipsize(Pango.EllipsizeMode.END)
+        self.gpu_vram = self._label("", "detail")
+        self.gpu_vram.set_ellipsize(Pango.EllipsizeMode.END)
+        self.spark_gpu = Sparkline(self.theme, self.scheme, "gpuAccent")
+        self.gpu_card = self._card(spacing=10)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        info.set_valign(Gtk.Align.CENTER)
+        titlerow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        titlerow.pack_start(self._label("GPU", "card-title"), False, False, 0)
+        titlerow.pack_start(self.temp_gpu[0], False, False, 0)
+        info.pack_start(titlerow, False, False, 0)
+        info.pack_start(self.gpu_name, False, False, 0)
+        info.pack_start(self.gpu_vram, False, False, 0)
+        row.pack_start(self.ring_gpu, False, False, 0)
+        row.pack_start(info, True, True, 0)
+        self.gpu_card.pack_start(row, False, False, 0)
+        self.gpu_card.pack_start(self.spark_gpu, False, False, 0)
+
+        self.gauge_grid = Gtk.Grid()
+        self.gauge_grid.set_column_spacing(12)
+        self.gauge_grid.set_row_spacing(12)
+        self.gauge_grid.set_column_homogeneous(True)
+        self.gauge_grid.set_row_homogeneous(True)
+        self.dash_content.pack_start(self.gauge_grid, False, False, 0)
+
+        # 2x2 small cards (switches to 1-col when narrow)
+        self.small_grid = Gtk.Grid()
+        self.small_grid.set_column_spacing(12)
+        self.small_grid.set_row_spacing(12)
+        self.small_grid.set_column_homogeneous(True)
+        self.small_grid.set_row_homogeneous(True)
+
+        self.mem_bar = MiniBar(self.theme, self.scheme)
+        self.mem_detail = self._label("\u2014", "detail")
+        self.mem_detail.set_ellipsize(Pango.EllipsizeMode.END)
+        self.mem_card = self._small_card("Memory", [self.mem_bar, self.mem_detail])
+
+        self.disk_rates = self._label("\u2014", "detail")
+        self.disk_rates.set_ellipsize(Pango.EllipsizeMode.END)
+        self.disk_bar = MiniBar(self.theme, self.scheme)
+        self.disk_detail = self._label("\u2014", "detail")
+        self.disk_detail.set_ellipsize(Pango.EllipsizeMode.END)
+        self.disk_card = self._small_card("Disk", [self.disk_rates, self.disk_bar,
+                                                   self.disk_detail])
+
+        self.net_down = self._label("\u2014", "detail")
+        self.net_down.set_ellipsize(Pango.EllipsizeMode.END)
+        self.net_up = self._label("\u2014", "detail")
+        self.net_up.set_ellipsize(Pango.EllipsizeMode.END)
+        self.net_card = self._small_card("Network", [self.net_down, self.net_up])
+
+        self.uptime_value = self._label("\u2014", "value")
+        self.os_detail = self._label("\u2014", "detail")
+        self.os_detail.set_ellipsize(Pango.EllipsizeMode.END)
+        self.upt_card = self._card(spacing=6)
+        self.upt_card.pack_start(self._label("Uptime", "card-title"), False, False, 0)
+        self.upt_card.pack_start(self.uptime_value, False, False, 0)
+        self.upt_card.pack_start(self.os_detail, False, False, 0)
+
+        self.dash_page = page
+        self._apply_layout(560)
+        self.dash_content.pack_start(self.small_grid, False, False, 0)
+
+        # top processes preview
+        top_card = self._card(spacing=8)
+        titlerow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        titlerow.pack_start(self._label("Top processes", "card-title"),
+                            False, False, 0)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        titlerow.pack_start(spacer, True, True, 0)
+        view_all = Gtk.Button(label="View all")
+        view_all.get_style_context().add_class("btn")
+        view_all.get_style_context().add_class("btn-accent")
+        view_all.connect("clicked", lambda b: self._goto_processes())
+        titlerow.pack_start(view_all, False, False, 0)
+        top_card.pack_start(titlerow, False, False, 0)
+        self.top_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top_card.pack_start(self.top_rows, False, False, 0)
+        self.dash_content.pack_start(top_card, False, False, 0)
+
+        self.dash_content.hide()
+
+    def _small_card(self, title, children):
+        card = self._card(spacing=6)
+        card.pack_start(self._label(title, "card-title"), False, False, 0)
+        for child in children:
+            card.pack_start(child, False, False, 0)
+        return card
+
+    def _goto_processes(self):
+        self.stack.set_visible_child_name("processes")
+        self._rebuild_proc_rows(force=True)
+        # keep the tab indicator in sync
+        bar = self._find_seg_bar()
+        if bar:
+            for btn in bar.get_children():
+                if isinstance(btn, Gtk.ToggleButton) and btn.get_label() == "Processes":
+                    btn.set_active(True)
+
+    def _make_seg(self, container, items, on_toggle, active_key=None):
+        """A segmented-control row of ToggleButtons. GTK3 has no join_group
+        for ToggleButton, so exclusivity is manual; re-clicking the active
+        segment keeps it active (segmented controls never deselect)."""
+        btns = {}
+        sync = {"on": False}
+
+        def handler(btn, key):
+            if sync["on"]:
+                return
+            if not btn.get_active():
+                sync["on"] = True
+                btn.set_active(True)
+                sync["on"] = False
+                return
+            sync["on"] = True
+            for k, b in btns.items():
+                if k != key and b.get_active():
+                    b.set_active(False)
+            sync["on"] = False
+            on_toggle(key)
+
+        for key, label in items:
+            btn = Gtk.ToggleButton(label=label)
+            btn.set_mode(False)
+            btn.connect("toggled", handler, key)
+            container.pack_start(btn, True, True, 0)
+            btns[key] = btn
+        if active_key in btns:
+            # initial activation must NOT fire on_toggle (pages may not
+            # exist yet); the caller sets the initial visible page.
+            sync["on"] = True
+            btns[active_key].set_active(True)
+            sync["on"] = False
+        return btns
+
+    def _find_seg_bar(self):
+        for child in self.root.get_children():
+            if isinstance(child, Gtk.Box):
+                ctx = child.get_style_context()
+                if ctx.has_class("seg"):
+                    return child
+        return None
+
+    # -------------------------------------------------------- processes ----
+
+    def _build_processes(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        page.set_margin_top(4)
+        page.set_margin_bottom(16)
+        scroll.add(page)
+        self.stack.add_named(scroll, "processes")
+
+        seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        seg.set_halign(Gtk.Align.FILL)
+        seg.get_style_context().add_class("seg")
+        self._make_seg(seg, (("cpu", "CPU"), ("memory", "Memory"),
+                             ("gpu", "GPU")), self._on_sort,
+                       active_key=self.sort)
+        page.pack_start(seg, False, False, 0)
+
+        self.proc_stale = self._make_stale_banner()
+        page.pack_start(self.proc_stale[0], False, False, 0)
+
+        self.search = Gtk.Entry()
+        self.search.set_placeholder_text("Name or PID")
+        self.search.connect("changed", self._on_search)
+        page.pack_start(self.search, False, False, 0)
+
+        self.count_label = self._label("", "caption")
+        page.pack_start(self.count_label, False, False, 0)
+
+        gpu_note_text = ("Your PC's agent doesn't report GPU use per process, "
+                         "so this list is in CPU order.")
+        self.gpu_note = self._label(gpu_note_text, "caption")
+        self.gpu_note.get_style_context().add_class("detail")
+        _set_colored_text(self.gpu_note, gpu_note_text,
+                          self.theme.color(self.scheme, "warning"))
+        self.gpu_note.set_line_wrap(True)
+        self.gpu_note.hide()
+        page.pack_start(self.gpu_note, False, False, 0)
+
+        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.pack_start(self.rows_box, False, False, 0)
+
+        self.no_procs_label = self._label(
+            "Your PC didn't report any processes.", "caption")
+        self.no_procs_label.hide()
+        page.pack_start(self.no_procs_label, False, False, 0)
+
+    def _on_sort(self, key):
+        if self.sort != key:
+            self.sort = key
+            self.cfg["sort"] = key
+            try:
+                core.save_config(self.cfg)
+            except OSError:
+                pass
+            self._rebuild_proc_rows(force=True)
+
+    def _on_search(self, entry):
+        self.query = entry.get_text()
+        self._rebuild_proc_rows(force=True)
+
+    def _matching_procs(self):
+        procs = (self.snap or {}).get("processes", []) or []
+        needle = self.query.strip().lower()
+        hits = procs if not needle else [
+            p for p in procs
+            if needle in str(p.get("name", "")).lower()
+            or str(p.get("pid")) == needle
+        ]
+        if self.sort == "memory":
+            return sorted(hits, key=lambda p: p.get("memoryMB") or 0.0,
+                          reverse=True)
+        if self.sort == "gpu":
+            return sorted(
+                hits,
+                key=lambda p: (p.get("gpuUtilPercent") or 0.0,
+                               p.get("cpuUsage") or 0.0),
+                reverse=True)
+        return sorted(hits, key=lambda p: p.get("cpuUsage") or 0.0, reverse=True)
+
+    def _rebuild_proc_rows(self, force=False):
+        if self.stack.get_visible_child_name() != "processes" and not force:
+            return
+        key = (id(self.snap), self.sort, self.query)
+        if key == self._proc_key and not force:
+            return
+        self._proc_key = key
+        for child in self.rows_box.get_children():
+            self.rows_box.remove(child)
+        procs = (self.snap or {}).get("processes", []) or []
+        if not procs:
+            self.count_label.set_text("")
+            self.no_procs_label.show()
+            self.gpu_note.hide()
+            return
+        self.no_procs_label.hide()
+        matching = self._matching_procs()
+        n = len(matching)
+        if not self.query.strip():
+            word = "process" if n == 1 else "processes"
+            self.count_label.set_text(f"{n} {word} · click one to end it")
+        else:
+            self.count_label.set_text(f"{n} matching \u201c{self.query.strip()}\u201d")
+        all_null_gpu = self.sort == "gpu" and all(
+            p.get("gpuUtilPercent") is None for p in procs)
+        if all_null_gpu:
+            self.gpu_note.show()
+        else:
+            self.gpu_note.hide()
+        for p in matching:
+            self.rows_box.pack_start(self._proc_row(p), False, False, 0)
+        self.rows_box.show_all()
+
+    def _proc_metric(self, p):
+        """(value, token) for the row's right-hand number — mirrors iOS."""
+        total_gb = ((self.snap or {}).get("memory") or {}).get("totalGB") or 0
+        if self.sort == "memory":
+            if total_gb > 0:
+                return (p.get("memoryMB") or 0.0) / (total_gb * 1024) * 100
+            return 0.0
+        if self.sort == "gpu":
+            return p.get("gpuUtilPercent")
+        return p.get("cpuUsage")
+
+    def _proc_row(self, p):
+        ev = Gtk.EventBox()
+        ev.connect("button-press-event", lambda w, e, pr=p: self._kill_prompt(pr))
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        inner.get_style_context().add_class("proc")
+        val = self._proc_metric(p)
+        tok_key = self.theme.usage_token(val if val is not None else 0.0)
+        col = self.theme.color(self.scheme, tok_key)
+        letter = str(p.get("name", "?"))[:1].upper()
+        inner.pack_start(self._make_badge(letter, col), False, False, 0)
+        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        titlerow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        name = self._label(str(p.get("name", "?")), "proc-name")
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        titlerow.pack_start(name, False, False, 0)
+        if p.get("isSystem"):
+            syslbl = Gtk.Label(label="SYS")
+            syslbl.get_style_context().add_class("sys-badge")
+            titlerow.pack_start(syslbl, False, False, 0)
+        mid.pack_start(titlerow, False, False, 0)
+        sub = self._label(
+            f"PID {p.get('pid')} · {core.fmt_process_mem(p.get('memoryMB') or 0.0)}",
+            "caption")
+        mid.pack_start(sub, False, False, 0)
+        inner.pack_start(mid, True, True, 0)
+        metric = Gtk.Label(label=core.fmt_percent(val) if val is not None else "\u2013")
+        metric.get_style_context().add_class("metric")
+        metric.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key))
+        inner.pack_start(metric, False, False, 0)
+        xmark = Gtk.Label(label="\u00d7")
+        xmark.set_size_request(18, -1)
+        fg = Gdk.RGBA()
+        fg.parse(self.theme.color(self.scheme, "secondaryText"))
+        xmark.override_color(NORMAL, fg)
+        inner.pack_start(xmark, False, False, 0)
+        ev.add(inner)
+        return ev
+
+    def _kill_prompt(self, proc):
+        name = str(proc.get("name", "?"))
+        if proc.get("isSystem"):
+            body = ("This is a system process. Ending it can freeze or "
+                    "restart your PC.")
+        else:
+            body = (f"PID {proc.get('pid')} will be force-closed. "
+                    "Unsaved work in it will be lost.")
+        dlg = Gtk.MessageDialog(
+            transient_for=self.win, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text=f"End {name}?", secondary_text=body,
+            buttons=Gtk.ButtonsType.NONE)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("End Process", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            threading.Thread(target=self._kill_worker, args=(proc,),
+                             daemon=True).start()
+
+    def _kill_worker(self, proc):
+        client = self._client()
+        if client is None:
+            GLib.idle_add(self._toast, "No PC configured.", True)
+            return
+        try:
+            res = client.kill(proc.get("pid"))
+        except core.AgentError as exc:
+            if exc.code == 404:
+                GLib.idle_add(self._toast, "That process is already gone.")
+            else:
+                GLib.idle_add(self._toast, exc.friendly, True)
+            return
+        killed = res.get("killed") or {}
+        GLib.idle_add(self._toast,
+                      f"Ended {killed.get('name', proc.get('name', '?'))}")
+        self.poller.poll_now()
+
+    # ------------------------------------------------------------ power ----
+
+    def _build_power(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        page.set_margin_top(4)
+        page.set_margin_bottom(16)
+        self.stack.add_named(page, "power")
+
+        info = self._card(Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.power_badge = self._make_badge("P",
+                                            self.theme.color(self.scheme, "cpuAccent"),
+                                            alpha=0.15, size=48)
+        info.pack_start(self.power_badge, False, False, 0)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vb.set_valign(Gtk.Align.CENTER)
+        self.power_pc = self._label("CoreGauge", "card-title")
+        self.power_os = self._label("\u2014", "caption")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.power_conn = self._make_conn_pill()
+        row.pack_start(self.power_conn[0], False, False, 0)
+        self.power_uptime = self._label("\u2014", "caption")
+        row.pack_start(self.power_uptime, False, False, 0)
+        vb.pack_start(self.power_pc, False, False, 0)
+        vb.pack_start(self.power_os, False, False, 0)
+        vb.pack_start(row, False, False, 0)
+        info.pack_start(vb, True, True, 0)
+        page.pack_start(info, False, False, 0)
+
+        self.pend_card = self._card(spacing=8)
+        self.pend_count = Gtk.Label(label="0")
+        self.pend_count.get_style_context().add_class("count-big")
+        self.pend_count.set_halign(Gtk.Align.CENTER)
+        self.pend_caption = self._label("", "caption", xalign=0.5)
+        self.pend_caption.set_halign(Gtk.Align.CENTER)
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.get_style_context().add_class("cancel-btn")
+        cancel_btn.set_halign(Gtk.Align.CENTER)
+        cancel_btn.connect("clicked", lambda b: self._power_worker("cancel"))
+        self.pend_card.pack_start(self.pend_count, False, False, 0)
+        self.pend_card.pack_start(self.pend_caption, False, False, 0)
+        self.pend_card.pack_start(cancel_btn, False, False, 0)
+        self.pend_card.hide()
+        page.pack_start(self.pend_card, False, False, 0)
+
+        self.btn_restart = Gtk.Button(label="Restart PC")
+        self.btn_restart.get_style_context().add_class("power-restart")
+        self.btn_restart.connect("clicked", lambda b: self._power_prompt("restart"))
+        page.pack_start(self.btn_restart, False, False, 0)
+
+        self.btn_off = Gtk.Button(label="Shut Down")
+        self.btn_off.get_style_context().add_class("power-shutdown")
+        self.btn_off.connect("clicked", lambda b: self._power_prompt("shutdown"))
+        page.pack_start(self.btn_off, False, False, 0)
+
+        self.power_note = self._label("Power control needs a live connection.",
+                                      "caption", xalign=0.5)
+        self.power_note.set_halign(Gtk.Align.CENTER)
+        self.power_note.hide()
+        page.pack_start(self.power_note, False, False, 0)
+
+    def _power_prompt(self, action):
+        if self.state != "connected":
+            self._toast("Power control needs a live connection.", True)
+            return
+        pc = (self.snap or {}).get("pcName") or "your PC"
+        if action == "restart":
+            title = f"Restart {pc}?"
+            body = ("It reboots and unsaved work is lost. "
+                    "You have a few seconds to cancel.")
+            confirm = "Restart PC"
+        else:
+            title = f"Shut down {pc}?"
+            body = ("It powers off completely and unsaved work is lost. "
+                    "You have a few seconds to cancel.")
+            confirm = "Shut Down"
+        dlg = Gtk.MessageDialog(
+            transient_for=self.win, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text=title, secondary_text=body, buttons=Gtk.ButtonsType.NONE)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button(confirm, Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            threading.Thread(target=self._power_worker, args=(action,),
+                             daemon=True).start()
+
+    def _power_worker(self, action):
+        client = self._client()
+        if client is None:
+            GLib.idle_add(self._toast, "No PC configured.", True)
+            return
+        try:
+            res = client.power(action)
+        except core.AgentError as exc:
+            GLib.idle_add(self._toast, exc.friendly, True)
+            return
+        GLib.idle_add(self._power_response, action, res)
+
+    def _power_response(self, action, res):
+        if not res.get("ok", False):
+            detail = res.get("detail") or ""
+            rc = res.get("returncode")
+            if detail:
+                self._toast(f"Agent reported: {detail}", True)
+            else:
+                self._toast(f"Agent reported failure (exit {rc})", True)
+            return
+        if action == "cancel":
+            self._hide_pending()
+            self._toast("Power action cancelled.")
+            return
+        delay = res.get("delaySeconds") or 0
+        if delay > 0:
+            self._pend = {"action": action, "deadline": time.time() + delay}
+            verb = "Restart" if action == "restart" else "Shut down"
+            self.pend_caption.set_text(f"until {verb} this PC")
+            self.pend_card.show()
+            if self._pend_src:
+                GLib.source_remove(self._pend_src)
+            self._pend_src = GLib.timeout_add(250, self._power_tick)
+        else:
+            self._toast("Power action sent.")
+
+    def _power_tick(self):
+        if not self._pend:
+            self._pend_src = None
+            return False
+        rem = self._pend["deadline"] - time.time()
+        if rem <= 0:
+            self._hide_pending()
+            self._pend_src = None
+            return False
+        self.pend_count.set_text(str(max(1, math.ceil(rem))))
+        return True
+
+    def _hide_pending(self):
+        self._pend = None
+        if self._pend_src:
+            GLib.source_remove(self._pend_src)
+            self._pend_src = None
+        self.pend_card.hide()
+
+    # -------------------------------------------------------- settings ----
+
+    def _open_settings(self):
+        dlg = Gtk.Dialog(title="Setup", transient_for=self.win, modal=True)
+        self._dlg = dlg
+        dlg.set_default_size(460, 780)
+        content = dlg.get_content_area()
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_margin_top(14)
+        box.set_margin_bottom(14)
+        scroll.add(box)
+        content.pack_start(scroll, True, True, 0)
+
+        # --- Monitor a PC ---
+        box.pack_start(self._settings_section(
+            "Monitor a PC", self._build_conn_section), False, False, 0)
+        # --- This PC (agent) ---
+        box.pack_start(self._settings_section(
+            "This PC — agent", self._build_agent_section), False, False, 0)
+        # --- Polling + appearance + system ---
+        box.pack_start(self._settings_section(
+            "Polling & appearance", self._build_prefs_section), False, False, 0)
+
+        about = self._label(
+            f"{core.APP_NAME} v{core.VERSION} · protocol v{core.PROTOCOL_VERSION} "
+            f"· theme.json v{self.theme.version}", "caption", xalign=0.5)
+        about.set_halign(Gtk.Align.CENTER)
+        box.pack_start(about, False, False, 0)
+
+        dlg.add_button("Done", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.connect("delete-event", lambda w, e: (dlg.response(Gtk.ResponseType.OK), True)[1])
+        dlg.show_all()
+        resp = dlg.run()
+        if resp == Gtk.ResponseType.OK:
+            self._save_settings()
+        dlg.destroy()
+        self._dlg = None
+        self._update_status_lbl = None
+        self._update_check_btn = None
+        return False
+
+    def _save_settings(self):
+        """Read the dialog fields back into cfg and persist (0600)."""
+        host_w = self._set.get("host")
+        port_w = self._set.get("port")
+        tok_w = self._set.get("token")
+        interval_w = self._set.get("interval")
+        old_host = str(self.cfg.get("host", "")).strip()
+        old_port = int(self.cfg.get("port", 8770))
+        new_host = host_w.get_text().strip() if host_w is not None else old_host
+        try:
+            new_port = (int(port_w.get_text().strip() or 8770)
+                        if port_w is not None else old_port)
+        except ValueError:
+            new_port = old_port
+        if not 1 <= new_port <= 65535:
+            new_port = old_port
+        if tok_w is not None:
+            self.cfg["token"] = tok_w.get_text()
+        if interval_w is not None:
+            vals = (1, 2, 3, 5, 10)
+            idx = interval_w.get_active()
+            if idx is not None and 0 <= idx < len(vals):
+                self.cfg["interval"] = float(vals[idx])
+        self.cfg["host"] = new_host
+        self.cfg["port"] = new_port
+        try:
+            core.save_config(self.cfg)
+        except OSError as exc:
+            self._toast(f"Could not save settings: {exc}", True)
+            return
+        if new_host != old_host or new_port != old_port:
+            self.snap = None
+            self.last_updated = None
+            self.state = "connecting" if new_host else "none"
+            self._set_conn(self.state)
+            self._set_stale(False)
+        self._refresh_visibility()
+        self.poller.poll_now()
+        self._toast("Saved.")
+
+    def _settings_section(self, title, builder):
+        card = self._card(spacing=10)
+        card.pack_start(self._label(title, "card-title"), False, False, 0)
+        builder(card)
+        return card
+
+    def _field_row(self, parent, grid, row, label_text, widget):
+        lbl = self._label(label_text, "caption")
+        lbl.set_valign(Gtk.Align.CENTER)
+        grid.attach(lbl, 0, row, 1, 1)
+        grid.attach(widget, 1, row, 1, 1)
+
+    def _build_conn_section(self, card):
+        grid = Gtk.Grid()
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(8)
+        grid.set_column_homogeneous(False)
+        grid.set_row_homogeneous(False)
+
+        host = Gtk.Entry()
+        host.set_placeholder_text("e.g. 192.168.1.100")
+        host.set_text(str(self.cfg.get("host", "")))
+        port = Gtk.Entry()
+        port.set_placeholder_text("8770")
+        port.set_text(str(self.cfg.get("port", 8770)))
+        port.set_max_length(5)
+        tok = Gtk.Entry()
+        tok.set_placeholder_text("From the agent's config.json")
+        tok.set_text(str(self.cfg.get("token", "")))
+        tok.set_visibility(False)
+
+        def toggle_visibility(btn):
+            showing = tok.get_visibility()
+            tok.set_visibility(not showing)
+            btn.set_label("Hide" if not showing else "Show")
+
+        show_btn = Gtk.Button(label="Show")
+        show_btn.get_style_context().add_class("btn")
+        show_btn.connect("clicked", toggle_visibility)
+        tokrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tokrow.pack_start(tok, True, True, 0)
+        tokrow.pack_start(show_btn, False, False, 0)
+
+        self._field_row(card, grid, 0, "Host", host)
+        self._field_row(card, grid, 1, "Port", port)
+        self._field_row(card, grid, 2, "Token", tokrow)
+        card.pack_start(grid, False, False, 0)
+
+        btnrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        test_btn = Gtk.Button(label="Test connection")
+        test_btn.get_style_context().add_class("btn")
+        test_btn.connect("clicked", lambda b: self._test_connection(host, port, tok))
+        scan_btn = Gtk.Button(label="Scan LAN")
+        scan_btn.get_style_context().add_class("btn")
+        scan_btn.connect("clicked", lambda b: self._scan_lan(scan_btn, port))
+        btnrow.pack_start(test_btn, False, False, 0)
+        btnrow.pack_start(scan_btn, False, False, 0)
+        card.pack_start(btnrow, False, False, 0)
+
+        pair_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pair_entry = Gtk.Entry()
+        pair_entry.set_placeholder_text("Paste coregauge://pair?v=1&... link")
+        pair_apply = Gtk.Button(label="Apply")
+        pair_apply.get_style_context().add_class("btn")
+        pair_match = self._label("", "detail")
+
+        def _apply_pair(_b):
+            try:
+                info = core.parse_pair_uri(pair_entry.get_text())
+            except ValueError as exc:
+                pair_match.set_text(str(exc))
+                return
+            host.set_text(info["host"])
+            port.set_text(str(info["port"]))
+            tok.set_text(info["token"])
+            pair_match.set_text(
+                f"Match code: {core.format_pair_code(info['code'])} — confirm both screens match")
+
+        pair_apply.connect("clicked", _apply_pair)
+        pair_box.pack_start(pair_entry, True, True, 0)
+        pair_box.pack_start(pair_apply, False, False, 0)
+        card.pack_start(pair_box, False, False, 0)
+        card.pack_start(pair_match, False, False, 0)
+
+        self._test_result = self._label("", "caption")
+        self._test_result.set_line_wrap(True)
+        card.pack_start(self._test_result, False, False, 0)
+
+        self._scan_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.pack_start(self._scan_box, False, False, 0)
+
+        self._set.update(host=host, port=port, token=tok)
+
+    def _make_qr_widget(self, data, size=128):
+        """Render QR code via qrencode CLI or qrcode module if installed."""
+        import io
+        import shutil
+        import subprocess
+        from gi.repository import GdkPixbuf
+        png_bytes = None
+        if shutil.which("qrencode"):
+            try:
+                res = subprocess.run(
+                    ["qrencode", "-t", "PNG", "-m", "2", "-s", "4", "-o", "-", data],
+                    capture_output=True, timeout=3, check=True)
+                png_bytes = res.stdout
+            except Exception:
+                png_bytes = None
+        if png_bytes is None:
+            try:
+                import qrcode
+                img = qrcode.make(data)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+            except Exception:
+                return None
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+            loader.write(png_bytes)
+            loader.close()
+            pb = loader.get_pixbuf().scale_simple(
+                size, size, GdkPixbuf.InterpType.NEAREST)
+            return Gtk.Image.new_from_pixbuf(pb)
+        except Exception:
+            return None
+
+    def _build_agent_section(self, card):
+        ag = core.local_agent_status()
+        self._agent_status_lbl = self._label("", "caption")
+        self._agent_status_lbl.set_line_wrap(True)
+        card.pack_start(self._agent_status_lbl, False, False, 0)
+
+        if ag.get("installed"):
+            lan = core.lan_ip()
+            host_for_url = lan or "127.0.0.1"
+            url = f"http://{host_for_url}:{ag.get('port')}"
+            url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            url_lbl = self._label(url, "detail")
+            url_lbl.set_selectable(True)
+            url_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            copy_url = Gtk.Button(label="Copy")
+            copy_url.get_style_context().add_class("btn")
+            copy_url.connect("clicked",
+                             lambda b, t=url: self._copy(t, "LAN address"))
+            url_row.pack_start(url_lbl, True, True, 0)
+            url_row.pack_start(copy_url, False, False, 0)
+            card.pack_start(url_row, False, False, 0)
+
+            full_tok = str(ag.get("token", ""))
+            masked = "\u2022" * 8 + (full_tok[-4:] if full_tok else "")
+            tok_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            tok_lbl = self._label(f"Token  {masked}", "detail")
+            tok_state = {"shown": False}
+            show_btn = Gtk.Button(label="Show")
+            show_btn.get_style_context().add_class("btn")
+
+            def _toggle_tok():
+                tok_state["shown"] = not tok_state["shown"]
+                tok_lbl.set_text("Token  " + (full_tok if tok_state["shown"]
+                                              else masked))
+                show_btn.set_label("Hide" if tok_state["shown"] else "Show")
+            show_btn.connect("clicked", lambda b: _toggle_tok())
+
+            copy_tok = Gtk.Button(label="Copy")
+            copy_tok.get_style_context().add_class("btn")
+            copy_tok.connect("clicked", lambda b, t=full_tok:
+                             self._copy(t, "Token"))
+            tok_row.pack_start(tok_lbl, True, True, 0)
+            tok_row.pack_start(show_btn, False, False, 0)
+            tok_row.pack_start(copy_tok, False, False, 0)
+            card.pack_start(tok_row, False, False, 0)
+
+            if full_tok:
+                p_uri = core.pair_uri(host_for_url, ag.get("port"), full_tok,
+                                      socket.gethostname())
+                p_code = core.pair_code(host_for_url, ag.get("port"), full_tok)
+                pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                qr_widget = self._make_qr_widget(p_uri, 128)
+                if qr_widget is not None:
+                    pair_row.pack_start(qr_widget, False, False, 0)
+                pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                pv.set_valign(Gtk.Align.CENTER)
+                pv.pack_start(self._label("MATCH CODE", "caption"), False, False, 0)
+                code_lbl = self._label(core.format_pair_code(p_code), "value")
+                pv.pack_start(code_lbl, False, False, 0)
+                copy_pair = Gtk.Button(label="Copy pairing link")
+                copy_pair.get_style_context().add_class("btn")
+                copy_pair.connect("clicked", lambda b, u=p_uri:
+                                  self._copy(u, "Pairing link"))
+                pv.pack_start(copy_pair, False, False, 0)
+                pair_row.pack_start(pv, True, True, 0)
+                card.pack_start(pair_row, False, False, 0)
+
+            flags = (f"Kill: {'on' if ag.get('enableKill') else 'off'} · "
+                     f"Power: {'on' if ag.get('enablePower') else 'off'} · "
+                     f"delay {ag.get('powerDelaySeconds')}s")
+            card.pack_start(self._label(flags, "caption"), False, False, 0)
+
+            svc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            if ag.get("running"):
+                stop_btn = Gtk.Button(label="Stop agent")
+                stop_btn.get_style_context().add_class("btn")
+                stop_btn.connect("clicked", lambda b: self._agent_set(False))
+                svc_row.pack_start(stop_btn, False, False, 0)
+            else:
+                start_btn = Gtk.Button(label="Start agent")
+                start_btn.get_style_context().add_class("btn")
+                start_btn.connect("clicked", lambda b: self._agent_set(True))
+                svc_row.pack_start(start_btn, False, False, 0)
+            mono_btn = Gtk.Button(label="Monitor this PC")
+            mono_btn.get_style_context().add_class("btn")
+            mono_btn.get_style_context().add_class("btn-accent")
+            mono_btn.connect("clicked", lambda b: self._monitor_this_pc(ag))
+            svc_row.pack_start(mono_btn, False, False, 0)
+            card.pack_start(svc_row, False, False, 0)
+            phone = ("On your phone: CoreGauge app \u2192 settings \u2192 Host "
+                     f"{host_for_url} \u00b7 Port {ag.get('port')} \u00b7 "
+                     "paste the token (Copy above). Test first in the "
+                     f"phone's browser: {url}/health")
+            phone_lbl = self._label(phone, "caption")
+            phone_lbl.set_line_wrap(True)
+            card.pack_start(phone_lbl, False, False, 0)
+
+            fw_name, fw_hint = core.firewall_status(ag.get("port"))
+            if fw_hint:
+                fw_text = (f"Firewall detected ({fw_name}) \u2014 if your "
+                           f"phone can't connect, allow the port:  {fw_hint}")
+                fw_col = self.theme.color(self.scheme, "warning")
+            else:
+                fw_text = ("No active host firewall detected \u2014 the agent "
+                           "should be reachable on your LAN.")
+                fw_col = self.theme.color(self.scheme, "secondaryText")
+            fw_lbl = self._label(fw_text, "caption")
+            fw_lbl.set_line_wrap(True)
+            _set_colored_text(fw_lbl, fw_text, fw_col)
+            card.pack_start(fw_lbl, False, False, 0)
+        else:
+            hint = ("Run ./install.sh from the coregauge-linux repo, then "
+                    "reopen Setup.")
+            hint_lbl = self._label(hint, "caption")
+            hint_lbl.set_line_wrap(True)
+            card.pack_start(hint_lbl, False, False, 0)
+
+        if ag.get("installed"):
+            dot_col = (self.theme.color(self.scheme, "success")
+                       if ag.get("running")
+                       else self.theme.color(self.scheme, "warning"))
+            state = "running" if ag.get("running") else "installed, stopped"
+            _set_colored_text(
+                self._agent_status_lbl,
+                f"Agent {state} on port {ag.get('port')}", dot_col)
+        else:
+            self._agent_status_lbl.set_text("Agent not installed on this PC.")
+
+    def _build_prefs_section(self, card):
+        grid = Gtk.Grid()
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(8)
+
+        interval = Gtk.ComboBoxText()
+        for val in (1, 2, 3, 5, 10):
+            interval.append_text(f"{val} s")
+        try:
+            idx = (1, 2, 3, 5, 10).index(int(self.cfg.get("interval", 3)))
+        except ValueError:
+            idx = 2
+        interval.set_active(idx)
+        self._set["interval"] = interval
+        self._field_row(card, grid, 0, "Poll every", interval)
+
+        theme_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        theme_seg.get_style_context().add_class("seg")
+        self._make_seg(theme_seg, (("dark", "Dark"), ("light", "Light")),
+                       self._on_theme, active_key=self.scheme)
+        self._field_row(card, grid, 1, "Theme", theme_seg)
+
+        autostart = Gtk.Switch()
+        autostart.set_active(bool(self.cfg.get("launchAtLogin"))
+                             or core.autostart_enabled())
+        autostart.set_halign(Gtk.Align.END)
+        autostart.connect("state-set", self._on_autostart)
+        self._field_row(card, grid, 2, "Launch at login", autostart)
+
+        ver_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ver_lbl = self._label(f"v{core.VERSION}", "detail")
+        check_btn = Gtk.Button(label="Check for updates")
+        check_btn.get_style_context().add_class("btn")
+        check_btn.connect("clicked", lambda b: self._start_update_check(manual=True))
+        ver_row.pack_start(ver_lbl, False, False, 0)
+        ver_row.pack_start(check_btn, False, False, 0)
+        self._field_row(card, grid, 3, "Version", ver_row)
+        card.pack_start(grid, False, False, 0)
+
+        self._update_check_btn = check_btn
+        self._update_status_lbl = self._label("", "caption")
+        self._update_status_lbl.set_line_wrap(True)
+        if self._update_info:
+            _set_colored_text(
+                self._update_status_lbl,
+                f"Update available: v{self._update_info['version']}",
+                self.theme.color(self.scheme, "success"))
+        card.pack_start(self._update_status_lbl, False, False, 0)
+
+        note = self._label(
+            "The agent samples at 1 Hz no matter what; polling faster only "
+            "shows it sooner. Polling pauses completely while the window is "
+            "minimised.", "caption")
+        note.set_line_wrap(True)
+        card.pack_start(note, False, False, 0)
+
+    def _on_theme(self, key):
+        if self.scheme != key:
+            self.scheme = key
+            self.cfg["theme"] = key
+            self._apply_css()
+            # re-render dynamic colours for the new scheme
+            for pill in self._conn_pills:
+                pill[0].override_background_color(NORMAL, Gdk.RGBA())
+            if self.snap:
+                self._on_snapshot(self.snap)
+            else:
+                self._set_conn(self.state)
+            for w in self._stale_widgets():
+                w.queue_draw()
+
+    def _stale_widgets(self):
+        out = [self.ring_cpu, self.ring_gpu, self.spark_cpu, self.spark_gpu,
+               self.mem_bar, self.disk_bar]
+        return out
+
+    def _on_autostart(self, switch, state):
+        ok = core.set_autostart(state)
+        self.cfg["launchAtLogin"] = ok
+        try:
+            core.save_config(self.cfg)
+        except OSError:
+            pass
+
+    def _copy(self, text, what):
+        if not text:
+            self._toast(f"Nothing to copy ({what}).", True)
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+        self._toast(f"Copied {what}.")
+
+    def _monitor_this_pc(self, ag):
+        host = self._set.get("host")
+        port = self._set.get("port")
+        tok = self._set.get("token")
+        if host is None:
+            return
+        host.set_text("127.0.0.1")
+        port.set_text(str(ag.get("port", 8770)))
+        if ag.get("token"):
+            tok.set_text(str(ag.get("token")))
+        self._set_test_result("Filled in from the local agent — press Save "
+                              "(Done) to apply.", False)
+
+    def _agent_set(self, want):
+        ok, msg = core.set_agent_running(want)
+        verb = "start" if want else "stop"
+        if ok:
+            self._toast(f"Agent {verb}ed.")
+        else:
+            self._toast(f"Could not {verb} the agent: {msg}", True)
+
+    def _set_test_result(self, text, failed):
+        col = self.theme.color(self.scheme, "danger" if failed else "success")
+        _set_colored_text(self._test_result, text, col)
+
+    def _start_update_check(self, manual=False):
+        if manual and self._update_check_btn is not None:
+            self._update_check_btn.set_sensitive(False)
+        if manual and self._update_status_lbl is not None:
+            self._update_status_lbl.set_text("Checking for updates\u2026")
+
+        def worker():
+            status, payload = core.check_for_update_status()
+            GLib.idle_add(self._on_update_checked, status, payload, manual)
+
+        threading.Thread(target=worker, daemon=True,
+                         name="coregauge-gui-update-check").start()
+
+    def _on_update_checked(self, status, payload, manual=False):
+        if status in ("update", "current"):
+            core.record_update_check(self.cfg)
+        if status == "update" and isinstance(payload, dict):
+            self._update_info = payload
+            self.update_btn.set_label(f"Update v{payload['version']}")
+            self.update_btn.show()
+        if self._dlg is not None:
+            if self._update_check_btn is not None:
+                self._update_check_btn.set_sensitive(True)
+            if manual and self._update_status_lbl is not None:
+                if status == "update" and isinstance(payload, dict):
+                    _set_colored_text(
+                        self._update_status_lbl,
+                        f"Update available: v{payload['version']}",
+                        self.theme.color(self.scheme, "success"))
+                elif status == "current":
+                    _set_colored_text(
+                        self._update_status_lbl,
+                        f"Up to date (v{core.VERSION}).",
+                        self.theme.color(self.scheme, "success"))
+                else:
+                    _set_colored_text(
+                        self._update_status_lbl,
+                        "Could not check for updates.",
+                        self.theme.color(self.scheme, "warning"))
+        return False
+
+    def _on_open_update(self, _btn=None):
+        raw = (self._update_info or {}).get("url")
+        safe_url = core.validated_release_url(raw)
+        try:
+            Gio.AppInfo.launch_default_for_uri(safe_url, None)
+        except Exception:
+            try:
+                webbrowser.open(safe_url)
+            except Exception:
+                pass
+
+    def _test_connection(self, host_e, port_e, tok_e):
+        host = host_e.get_text().strip()
+        try:
+            port = int(port_e.get_text().strip() or 8770)
+        except ValueError:
+            self._set_test_result("Port must be a number.", True)
+            return
+        token = tok_e.get_text()
+        self._set_test_result("Testing\u2026", False)
+
+        def worker():
+            client = core.AgentClient(host or "127.0.0.1", port, token)
+            try:
+                health = client.health()
+                snap = client.snapshot()
+            except core.AgentError as exc:
+                GLib.idle_add(self._set_test_result, exc.friendly, True)
+                return
+            pc = health.get("pcName", "?")
+            ver = health.get("version")
+            procs = len(snap.get("processes", []) or [])
+            GLib.idle_add(self._set_test_result,
+                          f"Connected — {pc} (protocol v{ver}, "
+                          f"{procs} processes)", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _scan_lan(self, scan_btn, port_e):
+        try:
+            port = int(port_e.get_text().strip() or 8770)
+        except ValueError:
+            port = 8770
+        scan_btn.set_sensitive(False)
+        scan_btn.set_label("Scanning\u2026")
+
+        def worker():
+            found = core.scan_lan(port)
+            GLib.idle_add(self._scan_done, scan_btn, found, port)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _scan_done(self, scan_btn, found, port=8770):
+        scan_btn.set_sensitive(True)
+        scan_btn.set_label("Scan LAN")
+        for child in self._scan_box.get_children():
+            self._scan_box.remove(child)
+        host_e = self._set.get("host")
+        port_e = self._set.get("port")
+        if not found:
+            lbl = self._label("No agents found on the local networks.",
+                              "caption")
+            self._scan_box.pack_start(lbl, False, False, 0)
+        else:
+            hdr = self._label(f"{len(found)} agent(s) found — click to use:",
+                              "caption")
+            self._scan_box.pack_start(hdr, False, False, 0)
+            for r in found:
+                ev = Gtk.EventBox()
+                inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                inner.get_style_context().add_class("proc")
+                inner.pack_start(self._label(
+                    f"{r['pcName']} — {r['host']}", "detail"), True, True, 0)
+                ev.add(inner)
+
+                def pick(w, e, r=r):
+                    if host_e is not None:
+                        host_e.set_text(r["host"])
+                    if port_e is not None:
+                        port_e.set_text(str(port))
+                    return False
+
+                ev.connect("button-press-event", pick)
+                self._scan_box.pack_start(ev, False, False, 0)
+        self._scan_box.show_all()
+
+    # ---------------------------------------------------------- updates ----
+
+    def _client(self):
+        host = str(self.cfg.get("host", "")).strip()
+        if not host:
+            return None
+        return core.AgentClient(host, int(self.cfg.get("port", 8770)),
+                                str(self.cfg.get("token", "")))
+
+    def _poll_target(self):
+        host = str(self.cfg.get("host", "")).strip()
+        if not host:
+            return None
+        return {"host": host, "port": int(self.cfg.get("port", 8770)),
+                "token": str(self.cfg.get("token", ""))}
+
+    def _poll_fetch(self, host, port, token):
+        return core.AgentClient(host, port, token).snapshot()
+
+    def _refresh_visibility(self):
+        has_host = bool(str(self.cfg.get("host", "")).strip())
+        if not has_host:
+            self.connect_card.show()
+            self.placeholder.hide()
+            self.dash_content.hide()
+        elif self.snap is None:
+            self.connect_card.hide()
+            self.placeholder.show()
+            if self.state == "offline":
+                self.ph_label.set_text("Can't connect")
+                self.ph_btn.show()
+                if getattr(self, "_ph_err", None) is not None:
+                    self._ph_err.show()
+            else:
+                self.ph_label.set_text("Connecting\u2026")
+                self.ph_btn.hide()
+                if getattr(self, "_ph_err", None) is not None:
+                    self._ph_err.hide()
+            self.dash_content.hide()
+        else:
+            self.connect_card.hide()
+            self.placeholder.hide()
+            self.dash_content.show()
+
+    def _on_snapshot(self, snap):
+        self.snap = snap
+        self.last_updated = time.strftime("%H:%M:%S")
+        if self.state != "connected":
+            self.state = "connected"
+        self._set_conn("connected")
+        self._set_stale(False)
+        ctx = self.dash_content.get_style_context()
+        if ctx.has_class("dimmed"):
+            ctx.remove_class("dimmed")
+        self._refresh_visibility()
+
+        pc = str(snap.get("pcName", "CoreGauge"))
+        self.pc_label.set_text(pc)
+        self.power_pc.set_text(pc)
+        self.power_os.set_text(str(snap.get("osVersion", "")))
+        self.power_uptime.set_text(
+            f"Uptime {core.fmt_uptime(snap.get('uptime', 0))}")
+        letter = pc[:1].upper() or "P"
+        col = self.theme.color(self.scheme, "cpuAccent")
+        self.power_badge.set_text(letter)
+        fg = Gdk.RGBA()
+        fg.parse(col)
+        self.power_badge.override_color(NORMAL, fg)
+        bg = Gdk.RGBA()
+        bg.parse(col)
+        bg.alpha = 0.15
+        self.power_badge.override_background_color(NORMAL, bg)
+
+        cpu = snap.get("cpu") or {}
+        usage = cpu.get("usage") or 0.0
+        self.ring_cpu.set_ring(usage)
+        self._set_temp_pill(self.temp_cpu, cpu.get("temperature"))
+        parts = []
+        if cpu.get("clockSpeed"):
+            parts.append(core.fmt_ghz(cpu["clockSpeed"]))
+        if cpu.get("cores"):
+            parts.append(f"{cpu['cores']} cores")
+        self.cpu_detail.set_text(" · ".join(parts) if parts else "\u2014")
+        self.spark_cpu.push(usage)
+
+        gpu = snap.get("gpu")
+        if isinstance(gpu, dict):
+            gusage = gpu.get("usage") or 0.0
+            self.ring_gpu.set_ring(gusage)
+            self._set_temp_pill(self.temp_gpu, gpu.get("temperature"))
+            self.gpu_name.set_text(str(gpu.get("name", "GPU")))
+            self.gpu_vram.set_text(core.fmt_vram(
+                gpu.get("memoryUsedGB") or 0.0, gpu.get("memoryTotalGB") or 0.0))
+            self.spark_gpu.push(gusage)
+        else:
+            self.ring_gpu.set_ring(0.0)
+            self._set_temp_pill(self.temp_gpu, None)
+            self.gpu_name.set_text("No GPU sensor")
+            self.gpu_vram.set_text("")
+
+        mem = snap.get("memory") or {}
+        used, total = mem.get("usedGB") or 0.0, mem.get("totalGB") or 0.0
+        mem_pct = (used / total * 100.0) if total > 0 else 0.0
+        tok_key = self.theme.usage_token(mem_pct)
+        if tok_key == "secondaryText":
+            tok_key = "cpuAccent"
+        self.mem_bar.set_bar(mem_pct, tok_key)
+        self.mem_detail.set_text(core.fmt_mem_string(used, total))
+
+        dsk = snap.get("disk") or {}
+        self.disk_rates.set_text(
+            f"R {core.fmt_mb_s(dsk.get('readMBs') or 0.0)} · "
+            f"W {core.fmt_mb_s(dsk.get('writeMBs') or 0.0)}")
+        d_used, d_total = dsk.get("usedGB") or 0.0, dsk.get("totalGB") or 0.0
+        d_pct = (d_used / d_total * 100.0) if d_total > 0 else 0.0
+        tok_key = self.theme.usage_token(d_pct)
+        if tok_key == "secondaryText":
+            tok_key = "cpuAccent"
+        self.disk_bar.set_bar(d_pct, tok_key)
+        self.disk_detail.set_text(core.fmt_disk_size(d_used, d_total))
+
+        net = snap.get("network") or {}
+        self.net_down.set_text(
+            f"\u2193 {core.fmt_kb_s(net.get('downloadKBs') or 0.0)}")
+        self.net_up.set_text(
+            f"\u2191 {core.fmt_kb_s(net.get('uploadKBs') or 0.0)}")
+
+        self.uptime_value.set_text(core.fmt_uptime(snap.get("uptime") or 0.0))
+        self.os_detail.set_text(str(snap.get("osVersion", "")))
+
+        # top-3 preview (by CPU)
+        procs = sorted(snap.get("processes", []) or [],
+                       key=lambda p: p.get("cpuUsage") or 0.0, reverse=True)
+        for child in self.top_rows.get_children():
+            self.top_rows.remove(child)
+        for p in procs[:3]:
+            self.top_rows.pack_start(self._top_row(p), False, False, 0)
+        self.top_rows.show_all()
+
+        connected = self.state == "connected"
+        self.btn_restart.set_sensitive(connected)
+        self.btn_off.set_sensitive(connected)
+        if connected:
+            self.power_note.hide()
+        else:
+            self.power_note.show()
+
+        self._rebuild_proc_rows()
+
+    def _top_row(self, p):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        name = self._label(str(p.get("name", "?")), "detail")
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        row.pack_start(name, True, True, 0)
+        val = p.get("cpuUsage") or 0.0
+        tok_key = self.theme.usage_token(val)
+        metric = Gtk.Label(label=core.fmt_percent(val))
+        metric.get_style_context().add_class("metric")
+        metric.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key))
+        row.pack_start(metric, False, False, 0)
+        mem = Gtk.Label(label=core.fmt_process_mem(p.get("memoryMB") or 0.0))
+        mem.get_style_context().add_class("caption")
+        mem.set_size_request(58, -1)
+        mem.set_halign(Gtk.Align.END)
+        row.pack_start(mem, False, False, 0)
+        return row
+
+    def _on_error(self, exc):
+        if self.snap is not None:
+            self._set_conn("offline")
+            self._set_stale(True, exc.friendly)
+            ctx = self.dash_content.get_style_context()
+            ctx.add_class("dimmed")
+            return
+        self._set_conn("offline")
+        self.power_note.show()
+        if str(self.cfg.get("host", "")).strip():
+            if not hasattr(self, "_ph_err"):
+                self._ph_err = self._label("", "caption")
+                self._ph_err.set_halign(Gtk.Align.CENTER)
+                self._ph_err.set_line_wrap(True)
+                self.placeholder.pack_start(self._ph_err, False, False, 0)
+            self._ph_err.set_text(exc.friendly)
+        self._refresh_visibility()
+
+    # ----------------------------------------------------------- toast ----
+
+    def _toast(self, msg, failed=False):
+        self.toast_lbl.set_text(msg)
+        tok_key = "danger" if failed else "success"
+        self.toast_lbl.override_color(
+            NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key))
+        self.toast_box.show()
+        if self._toast_src:
+            GLib.source_remove(self._toast_src)
+        self._toast_src = GLib.timeout_add(
+            5000 if failed else 2600, self._toast_hide)
+
+    def _toast_hide(self):
+        self.toast_box.hide()
+        self._toast_src = None
+        return False
+
+    # ------------------------------------------------------- lifecycle ----
+
+    def _build_tray(self):
+        """Create a system tray / taskbar indicator (AppIndicator3 or Gtk.StatusIcon)."""
+        icon_path = os.path.join(core.HERE, "icon.png")
+        menu = Gtk.Menu()
+        show_item = Gtk.MenuItem(label="Show / Hide CoreGauge")
+        show_item.connect("activate", lambda *_: self._toggle_window())
+        quit_item = Gtk.MenuItem(label="Quit CoreGauge")
+        quit_item.connect("activate", lambda *_: self._quit_app())
+        menu.append(show_item)
+        menu.append(Gtk.SeparatorMenuItem())
+        menu.append(quit_item)
+        menu.show_all()
+        self._tray_menu = menu
+
+        for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+            try:
+                gi.require_version(ns, "0.1")
+                mod = __import__(f"gi.repository.{ns}", fromlist=[ns])
+                ind = mod.Indicator.new(
+                    "coregauge",
+                    icon_path if os.path.isfile(icon_path) else "utilities-system-monitor",
+                    mod.IndicatorCategory.APPLICATION_STATUS,
+                )
+                ind.set_status(mod.IndicatorStatus.ACTIVE)
+                ind.set_title("CoreGauge")
+                ind.set_menu(menu)
+                self._tray = ind
+                self._tray_available = True
+                return
+            except Exception:
+                continue
+
+        try:
+            if os.path.isfile(icon_path):
+                si = Gtk.StatusIcon.new_from_file(icon_path)
+            else:
+                si = Gtk.StatusIcon.new_from_icon_name("utilities-system-monitor")
+            si.set_tooltip_text("CoreGauge")
+            si.set_visible(True)
+            si.connect("activate", lambda *_: self._toggle_window())
+            si.connect("popup-menu", self._on_tray_popup)
+            self._tray = si
+            self._tray_available = True
+        except Exception:
+            self._tray = None
+            self._tray_available = False
+
+    def _on_tray_popup(self, icon, button, activate_time):
+        self._tray_menu.popup(None, None, Gtk.StatusIcon.position_menu,
+                              icon, button, activate_time)
+
+    def _toggle_window(self):
+        if self.win.get_visible():
+            self.win.hide()
+            self.poller.pause()
+        else:
+            self.win.show_all()
+            self._refresh_visibility()
+            self.win.present()
+            self.poller.resume()
+
+    def _on_delete_event(self, window, event):
+        if self._tray_available and not self._quitting:
+            self.win.hide()
+            self.poller.pause()
+            return True
+        return False
+
+    def _quit_app(self):
+        self._quitting = True
+        self.poller.stop()
+        self.win.destroy()
+
+    def _on_window_state(self, window, event):
+        iconified = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
+        if iconified:
+            # the light-weight promise: no polling at all while hidden
+            self.poller.pause()
+        else:
+            self.poller.resume()
+
+    def _on_destroy(self, window):
+        self.poller.stop()
+        Gtk.main_quit()
+
+    def _take_shot(self):
+        try:
+            dlg = getattr(self, "_dlg", None)
+            if (getattr(self.args, "shot_full", False)
+                    and dlg is not None and dlg.get_window() is not None):
+                # the Setup dialog is its own window — capture it directly
+                # (the X root window grabs black under XWayland)
+                root = dlg.get_window()
+                alloc = dlg.get_allocation()
+                w, h = alloc.width, alloc.height
+            elif getattr(self.args, "shot_full", False):
+                root = Gdk.get_default_root_window()
+                w, h = root.get_width(), root.get_height()
+            else:
+                root = self.win.get_window()
+                alloc = self.win.get_allocation()
+                w, h = alloc.width, alloc.height
+            pb = Gdk.pixbuf_get_from_window(root, 0, 0, w, h)
+            if pb is not None:
+                pb.savev(self.args.screenshot, "png", [], [])
+                print(f"screenshot saved: {self.args.screenshot}")
+            else:
+                print("screenshot failed (no window pixbuf)")
+        except Exception as exc:
+            print(f"screenshot error: {exc}")
+        if self.args.shot_exit:
+            if getattr(self, "_dlg", None) is not None:
+                # wake the dialog's nested run() loop, or the process hangs
+                self._dlg.response(Gtk.ResponseType.CANCEL)
+            self._on_destroy(None)
+            return False
+        return False
+
+
+def _set_colored_text(label, text, color_hex):
+    """Set a label's text with a Pango span color.
+
+    GTK3: a CSS class that defines `color` beats the deprecated
+    gtk_widget_override_color, so markup is the reliable route for
+    dynamically colored labels (status lines, test results, notes).
+    """
+    esc = (str(text).replace("&", "&amp;")
+           .replace("<", "&lt;").replace(">", "&gt;"))
+    label.set_markup(f'<span foreground="{color_hex}">{esc}</span>')
+
+
+def run(args):
+    theme = core.Theme.load()
+    PulseUI(args, theme)
+    Gtk.main()
+    return 0

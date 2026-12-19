@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""Pulse for Linux — shared core (stdlib only, no GTK).
+
+Everything the GUI and the headless modes need that never touches the
+screen: config, theme tokens, the wire client, LAN scan, local-agent
+status, autostart, the lightweight poller, and the smoke/scan/poll-only
+commands. Imported by pulse_gui.py; also usable standalone:
+
+    python3 pulse_core.py --smoke        # health + strict snapshot decode
+    python3 pulse_core.py --scan         # LAN sweep for agents on :8770
+    python3 pulse_core.py --poll-only    # minimal headless poller
+
+Wire contract: PROTOCOL.md (v1) at the repo root.
+Design tokens: theme.json at the repo root — the single source of truth
+for every platform (see tools/emit_theme.py).
+"""
+
+import hashlib
+import http.client
+import ipaddress
+import json
+import math
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+APP_NAME = "CoreGauge"
+APP_ID = "coregauge"
+LEGACY_APP_ID = "pulse-gui"
+VERSION = "1.0.0"
+PROTOCOL_VERSION = 1
+UPDATE_CHECK_INTERVAL = 24 * 3600
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", APP_ID)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+LEGACY_CONFIG_PATH = os.path.join(
+    os.path.expanduser("~"), ".config", LEGACY_APP_ID, "config.json")
+AGENT_INSTALL_DIR = os.environ.get("PULSE_INSTALL_DIR") or os.path.join(
+    os.path.expanduser("~"), ".local", "share", "pulse-agent")
+AGENT_CONFIG_PATH = os.path.join(AGENT_INSTALL_DIR, "config.json")
+AGENT_SERVICE = "pulse-agent.service"
+AUTOSTART_DIR = os.path.join(os.path.expanduser("~"), ".config", "autostart")
+AUTOSTART_PATH = os.path.join(AUTOSTART_DIR, "pulse-gui.desktop")
+
+DEFAULT_CONFIG = {
+    "host": "",            # empty = nothing configured yet
+    "port": 8770,
+    "token": "",
+    "interval": 3.0,       # seconds between GUI polls (the agent samples at 1 Hz)
+    "theme": "dark",
+    "sort": "cpu",
+    "launchAtLogin": False,
+    "last_update_check": 0.0,
+}
+
+# Interface prefixes that never belong to a scan target (loopback,
+# containers, bridges, VPN taps, CGNAT) — same spirit as the Mac app.
+_SKIP_IFACES = ("lo", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "tailscale")
+
+
+# ---------------------------------------------------------------- config ----
+
+def pair_code(host, port, token):
+    """Deterministic 4-digit code shared with Windows/iOS/macOS."""
+    digest = hashlib.sha256(f"{host}:{int(port)}:{token}".encode("utf-8")).digest()
+    val = int.from_bytes(digest[:4], "big")
+    return f"{val % 10000:04d}"
+
+
+def format_pair_code(code):
+    return " ".join(str(code))
+
+
+def pair_uri(host, port, token, name=""):
+    code = pair_code(host, port, token)
+    q = {"v": "1", "host": host, "port": str(int(port)), "code": code, "token": token}
+    if name:
+        q["name"] = name
+    return "coregauge://pair?" + urllib.parse.urlencode(q)
+
+
+def parse_pair_uri(raw):
+    text = (raw or "").strip()
+    if not text.startswith("coregauge://pair?"):
+        raise ValueError("Not a coregauge://pair? link")
+    qs = urllib.parse.parse_qs(text.split("?", 1)[1], keep_blank_values=False)
+    host = (qs.get("host") or [""])[0].strip()
+    port_s = (qs.get("port") or [""])[0].strip()
+    token = (qs.get("token") or [""])[0]
+    code_in = (qs.get("code") or [""])[0].strip()
+    name = (qs.get("name") or [""])[0]
+    try:
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            raise ValueError()
+    except ValueError:
+        raise ValueError("Missing or invalid port")
+    if not host or not token:
+        raise ValueError("Missing host or token")
+    expected = pair_code(host, port, token)
+    if code_in and code_in != expected:
+        raise ValueError("4-digit code mismatch — verify pairing link")
+    return {"host": host, "port": port, "token": token, "code": expected, "name": name}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    path = CONFIG_PATH if os.path.isfile(CONFIG_PATH) else LEGACY_CONFIG_PATH
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for key in DEFAULT_CONFIG:
+                if key in data:
+                    cfg[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    try:
+        cfg["port"] = int(cfg["port"])
+    except (TypeError, ValueError):
+        cfg["port"] = DEFAULT_CONFIG["port"]
+    try:
+        cfg["interval"] = float(cfg["interval"])
+    except (TypeError, ValueError):
+        cfg["interval"] = DEFAULT_CONFIG["interval"]
+    try:
+        luc = float(cfg.get("last_update_check", 0.0))
+        cfg["last_update_check"] = luc if math.isfinite(luc) and luc >= 0.0 else 0.0
+    except (TypeError, ValueError):
+        cfg["last_update_check"] = 0.0
+    return cfg
+
+
+def save_config(cfg):
+    """Persist with 0600 — the file holds the agent token."""
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def resolve_target(host=None, port=0, tok=None):
+    """Precedence: CLI override > saved config > local agent config > loopback."""
+    cfg = load_config()
+    h = (host or cfg.get("host") or "").strip()
+    p = int(port or cfg.get("port") or DEFAULT_CONFIG["port"])
+    t = tok if tok is not None else str(cfg.get("token", ""))
+    if not h:
+        ag = local_agent_status()
+        if ag.get("installed"):
+            p = int(ag.get("port") or p)
+            t = t or str(ag.get("token", ""))
+        h = "127.0.0.1"
+    return {"host": h, "port": p, "token": t}
+
+
+# ---------------------------------------------------------------- theme ----
+
+def _hex_to_rgb01(hexstr):
+    h = hexstr.lstrip("#")
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+class Theme:
+    """Runtime view of theme.json — the single source of truth."""
+
+    def __init__(self, data):
+        self.data = data
+        self.schemes = data.get("schemes", {})
+        if "dark" not in self.schemes or "light" not in self.schemes:
+            raise ValueError("theme.json needs 'dark' and 'light' schemes")
+
+    @classmethod
+    def load(cls, path=None):
+        candidates = [
+            path,
+            os.path.join(HERE, "theme.json"),
+            os.path.join(REPO_ROOT, "theme.json"),
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                with open(cand, encoding="utf-8") as fh:
+                    return cls(json.load(fh))
+        raise FileNotFoundError(
+            "theme.json not found (looked next to gui/ and at the repo root)")
+
+    @property
+    def version(self):
+        return self.data.get("version", 1)
+
+    def comp(self):
+        return self.data.get("components", {})
+
+    def palette(self, scheme="dark"):
+        return self.schemes.get(scheme, self.schemes["dark"])
+
+    def color(self, scheme, token_key):
+        """'#RRGGBB' for a palette token."""
+        return self.palette(scheme).get(token_key, "#FF00FF")
+
+    def rgb01(self, scheme, token_key):
+        return _hex_to_rgb01(self.color(scheme, token_key))
+
+    def rgba(self, scheme, token_key, alpha):
+        return (*_hex_to_rgb01(self.color(scheme, token_key)), alpha)
+
+    def font_family(self):
+        fam = self.data.get("typography", {}).get("family", "")
+        return fam.split(",")[0].strip().strip("'\"") or "Sans"
+
+    def _step_token(self, key, default_key, value):
+        steps = self.data.get("thresholds", {}).get(key, [])
+        for step in steps:
+            if value < step.get("max", math.inf):
+                return step.get("token", "secondaryText")
+        return self.data.get("thresholds", {}).get(default_key, "danger")
+
+    def temp_token(self, value):
+        """Palette token for a temperature, per AppTheme.TemperatureColor."""
+        return self._step_token("temperature", "temperatureDefault", value)
+
+    def usage_token(self, value):
+        """Palette token for a usage %, per AppTheme.UsageColor."""
+        return self._step_token("usage", "usageDefault", value)
+
+
+# ------------------------------------------------------------- formatting ----
+# Mirrors pulse-ios Pulse/Models/SystemStats.swift `Format` exactly.
+
+def fmt_percent(value):
+    return f"{int(math.floor(value + 0.5))}%"
+
+
+def fmt_celsius(value):
+    return f"{value:.0f}\u00b0C"
+
+
+def fmt_gb(value):
+    return f"{value:.1f} GB"
+
+
+def fmt_disk_size(used_gb, total_gb):
+    if total_gb >= 1000:
+        return f"{used_gb / 1024:.2f} / {total_gb / 1024:.1f} TB"
+    return fmt_gb(used_gb) + " / " + fmt_gb(total_gb)
+
+
+def fmt_mb_s(value):
+    if value >= 1000:
+        return f"{value / 1000:.1f} GB/s"
+    return f"{value:.0f} MB/s"
+
+
+def fmt_kb_s(value):
+    if value >= 1024:
+        return f"{value / 1024:.1f} MB/s"
+    return f"{value:.0f} KB/s"
+
+
+def fmt_uptime(interval):
+    total = int(interval)
+    days = total // 86400
+    hours = (total % 86400) // 3600
+    minutes = (total % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def fmt_ghz(mhz):
+    return f"{mhz / 1000:.1f} GHz"
+
+
+def fmt_vram(used_gb, total_gb):
+    return f"{used_gb:.1f} / {total_gb:.0f} GB VRAM"
+
+
+def fmt_mem_string(used_gb, total_gb):
+    return fmt_gb(used_gb) + " / " + fmt_gb(total_gb)
+
+
+def fmt_process_mem(memory_mb):
+    return f"{memory_mb:.0f} MB"
+
+
+# ----------------------------------------------------------- wire client ----
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class AgentError(Exception):
+    def __init__(self, code, message, friendly=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.friendly = friendly or message
+
+
+class AgentClient:
+    """Minimal PROTOCOL.md v1 client. One short-lived connection per call —
+    at LAN poll rates that is cheaper than managing keep-alive, and the
+    agent closes idle keep-alive connections after 30 s anyway."""
+
+    def __init__(self, host, port, tok=None, timeout=5.0):
+        self.host = host
+        self.port = int(port)
+        self.token = tok or ""
+        self.timeout = timeout
+
+    def _request(self, method, path, body=None, auth=False, timeout=None):
+        url = f"http://{self.host}:{self.port}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        req.add_header("Connection", "close")
+        if auth and self.token:
+            req.add_header("X-Pulse-Token", self.token)
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout or self.timeout) as resp:
+                raw, code = resp.read(), resp.status
+        except urllib.error.HTTPError as exc:
+            raw, code = exc.read(), exc.code
+        except urllib.error.URLError as exc:
+            reason = getattr(exc.reason, "strerror", None) or str(exc.reason)
+            raise AgentError(0, reason,
+                             f"Can't reach {self.host}:{self.port} \u2014 {reason}") from exc
+        except http.client.HTTPException as exc:
+            raise AgentError(0, str(exc),
+                             f"Bad response from {self.host}:{self.port} \u2014 {exc}") from exc
+        except (socket.timeout, TimeoutError, OSError) as exc:
+            raise AgentError(0, str(exc),
+                             f"Can't reach {self.host}:{self.port} \u2014 timed out") from exc
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            payload = {}
+        if code >= 400:
+            err = payload.get("error") if isinstance(payload, dict) else None
+            err = str(err) if err else f"HTTP {code}"
+            if code == 401 and auth:
+                err = ("Agent rejected the token \u2014 copy it from the "
+                       "agent's config.json")
+            raise AgentError(code, err, err)
+        if not isinstance(payload, dict):
+            raise AgentError(code, "non-object response",
+                             "Agent returned a non-object response")
+        return payload
+
+    def health(self):
+        return self._request("GET", "/health")
+
+    def snapshot(self):
+        return self._request("GET", "/snapshot", auth=True)
+
+    def kill(self, pid):
+        return self._request("POST", "/processes/kill", {"pid": int(pid)}, auth=True)
+
+    def power(self, action):
+        return self._request("POST", "/power", {"action": action}, auth=True)
+
+
+def validate_snapshot(snap):
+    """Strict PROTOCOL.md v1 shape check. Returns a list of problems
+    ([] = pass). Every field the client renders is verified, nullables
+    included — this is what --smoke gates on."""
+    problems = []
+    if not isinstance(snap, dict):
+        return ["snapshot is not a JSON object"]
+
+    def num(d, key, lab):
+        v = d.get(key) if isinstance(d, dict) else None
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            problems.append(f"{lab}.{key}: not a number ({v!r})")
+
+    def opt_num(d, key, lab):
+        v = d.get(key) if isinstance(d, dict) else None
+        if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool)):
+            problems.append(f"{lab}.{key}: not a number|null ({v!r})")
+
+    def stri(d, key, lab):
+        v = d.get(key) if isinstance(d, dict) else None
+        if not isinstance(v, str):
+            problems.append(f"{lab}.{key}: not a string ({v!r})")
+
+    stri(snap, "timestamp", "root")
+    stri(snap, "pcName", "root")
+    stri(snap, "osVersion", "root")
+    num(snap, "uptime", "root")
+    up = snap.get("uptime")
+    if isinstance(up, (int, float)) and not isinstance(up, bool) and up < 0:
+        problems.append("root.uptime: negative")
+
+    cpu = snap.get("cpu")
+    num(cpu, "usage", "cpu")
+    opt_num(cpu, "temperature", "cpu")
+    opt_num(cpu, "clockSpeed", "cpu")
+    cores = cpu.get("cores") if isinstance(cpu, dict) else None
+    if not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
+        problems.append(f"cpu.cores: not a positive int ({cores!r})")
+
+    gpu = snap.get("gpu")
+    if gpu is not None:
+        if not isinstance(gpu, dict):
+            problems.append("gpu: not an object|null")
+        else:
+            num(gpu, "usage", "gpu")
+            opt_num(gpu, "temperature", "gpu")
+            num(gpu, "memoryUsedGB", "gpu")
+            num(gpu, "memoryTotalGB", "gpu")
+            stri(gpu, "name", "gpu")
+
+    mem = snap.get("memory")
+    num(mem, "usedGB", "memory")
+    num(mem, "totalGB", "memory")
+    if isinstance(mem, dict):
+        tot = mem.get("totalGB")
+        if isinstance(tot, (int, float)) and not isinstance(tot, bool) and tot <= 0:
+            problems.append("memory.totalGB: <= 0")
+
+    dsk = snap.get("disk")
+    for key in ("readMBs", "writeMBs", "usedGB", "totalGB"):
+        num(dsk, key, "disk")
+    net = snap.get("network")
+    num(net, "downloadKBs", "network")
+    num(net, "uploadKBs", "network")
+
+    procs = snap.get("processes")
+    if not isinstance(procs, list):
+        problems.append("processes: not a list")
+    else:
+        for i, p in enumerate(procs[:200]):
+            lab = f"processes[{i}]"
+            pid = p.get("pid") if isinstance(p, dict) else None
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+                problems.append(f"{lab}.pid: not a positive int ({pid!r})")
+            stri(p, "name", lab)
+            num(p, "cpuUsage", lab)
+            num(p, "memoryMB", lab)
+            opt_num(p, "gpuMemoryMB", lab)
+            opt_num(p, "gpuUtilPercent", lab)
+            sysb = p.get("isSystem") if isinstance(p, dict) else None
+            if not isinstance(sysb, bool):
+                problems.append(f"{lab}.isSystem: not a bool ({sysb!r})")
+    return problems
+
+
+# --------------------------------------------------------------- LAN scan ----
+
+def local_networks():
+    """Private /24-style IPv4 networks on non-container interfaces."""
+    nets = []
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return nets
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface, cidr = parts[1], parts[3]
+        if iface.startswith(_SKIP_IFACES):
+            continue
+        try:
+            net = ipaddress.ip_interface(cidr).network
+        except ValueError:
+            continue
+        if net.version != 4 or not net.is_private:
+            continue
+        if net.prefixlen < 22 or net.prefixlen > 24:
+            continue  # only LAN-scale prefixes are worth sweeping
+        if net not in nets:
+            nets.append(net)
+    return nets
+
+
+def lan_ip():
+    """First private IPv4 of this machine — what a phone would type in."""
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface, cidr = parts[1], parts[3]
+        if iface.startswith(_SKIP_IFACES):
+            continue
+        try:
+            ip = ipaddress.ip_interface(cidr).ip
+        except ValueError:
+            continue
+        if ip.version == 4 and ip.is_private and not ip.is_loopback:
+            return str(ip)
+    return ""
+
+
+def scan_lan(port=8770, timeout=0.5, workers=64, nets=None):
+    """Sweep /health across local LANs. Returns [{host, pcName}, ...]."""
+    nets = local_networks() if nets is None else nets
+    hosts = [str(h) for net in nets for h in net.hosts()]
+
+    def probe(host):
+        try:
+            h = AgentClient(host, port, "", timeout=timeout).health()
+            if h.get("ok"):
+                return {"host": host, "pcName": str(h.get("pcName", "?"))}
+        except Exception:
+            pass
+        return None
+
+    found = []
+    if hosts:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for res in ex.map(probe, hosts):
+                if res:
+                    found.append(res)
+    found.sort(key=lambda r: tuple(int(part) for part in r["host"].split(".")))
+    return found
+
+
+# ------------------------------------------------------------ local agent ----
+
+def local_agent_status():
+    """What the Setup panel shows about THIS machine's agent."""
+    st = {"installed": False, "running": False, "port": DEFAULT_CONFIG["port"],
+          "token": "", "enableKill": True, "enablePower": True,
+          "powerDelaySeconds": 10}
+    st["installed"] = os.path.isdir(AGENT_INSTALL_DIR)
+    if os.path.isfile(AGENT_CONFIG_PATH):
+        try:
+            with open(AGENT_CONFIG_PATH, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                st["port"] = int(cfg.get("port", DEFAULT_CONFIG["port"]))
+                st["token"] = str(cfg.get("token", ""))
+                st["enableKill"] = bool(cfg.get("enableKill", True))
+                st["enablePower"] = bool(cfg.get("enablePower", True))
+                st["powerDelaySeconds"] = int(cfg.get("powerDelaySeconds", 10))
+        except (OSError, ValueError, TypeError):
+            pass
+    st["running"] = _service_active()
+    return st
+
+
+def _service_active():
+    try:
+        rc = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", AGENT_SERVICE],
+            timeout=5).returncode
+        return rc == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _import_agent():
+    """Import sibling or installed agent.py without duplicating its helpers."""
+    for candidate in (REPO_ROOT, AGENT_INSTALL_DIR):
+        if candidate and os.path.isfile(os.path.join(candidate, "agent.py")):
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+            break
+    try:
+        import agent
+        return agent
+    except ImportError:
+        return None
+
+
+def is_update_check_due(cfg, now=None):
+    """True when >24 h have elapsed since last_update_check."""
+    now_ts = time.time() if now is None else float(now)
+    try:
+        last = float(cfg.get("last_update_check") or 0.0)
+    except (TypeError, ValueError):
+        last = 0.0
+    return (now_ts - last) >= UPDATE_CHECK_INTERVAL
+
+
+def record_update_check(cfg, now=None):
+    """Persist last_update_check epoch in GUI config (best-effort)."""
+    cfg["last_update_check"] = time.time() if now is None else float(now)
+    try:
+        save_config(cfg)
+    except OSError:
+        pass
+
+
+def validated_release_url(raw_url):
+    agent = _import_agent()
+    if agent is not None and hasattr(agent, "_validated_release_url"):
+        return agent._validated_release_url(raw_url)
+    prefix = "https://github.com/liamlharris/coregauge-linux/"
+    fallback = "https://github.com/liamlharris/coregauge-linux/releases/latest"
+    if (isinstance(raw_url, str)
+            and raw_url.startswith(prefix)
+            and not any(c.isspace() for c in raw_url)):
+        return raw_url
+    return fallback
+
+
+def check_for_update(current=VERSION, timeout=5.0, api_url=None):
+    """Delegate update check to agent.check_for_update()."""
+    agent = _import_agent()
+    if agent is None or not hasattr(agent, "check_for_update"):
+        return None
+    return agent.check_for_update(current=current, timeout=timeout, api_url=api_url)
+
+
+def check_for_update_status(current=VERSION, timeout=5.0, api_url=None):
+    """Return ('update', info) | ('current', None) | ('error', msg) via agent.py."""
+    agent = _import_agent()
+    if agent is None:
+        return ("error", "agent module unavailable")
+    if hasattr(agent, "_fetch_release_update"):
+        return agent._fetch_release_update(
+            current=current, timeout=timeout, api_url=api_url)
+    info = check_for_update(current=current, timeout=timeout, api_url=api_url)
+    return ("update", info) if info else ("current", None)
+
+
+def firewall_status(port=DEFAULT_CONFIG["port"]):
+    """Detect an ACTIVE host firewall that could block LAN clients."""
+    agent = _import_agent()
+    if agent is None:
+        return (None, None)
+    return agent.firewall_hint(int(port or DEFAULT_CONFIG["port"]))
+
+
+def set_agent_running(want):
+    """systemctl --user start/stop pulse-agent. Returns (ok, message)."""
+    verb = "start" if want else "stop"
+    try:
+        r = subprocess.run(["systemctl", "--user", verb, AGENT_SERVICE],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            return True, ""
+        return False, (r.stderr or r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+# ---------------------------------------------------------------- autostart ----
+
+def autostart_enabled():
+    return os.path.isfile(AUTOSTART_PATH)
+
+
+def set_autostart(enabled):
+    if enabled:
+        os.makedirs(AUTOSTART_DIR, exist_ok=True)
+        script = os.path.join(HERE, "pulse_gui.py")
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={APP_NAME}",
+            "Comment=Monitor your CoreGauge PC",
+            f"Exec={sys.executable} {script}",
+            "Terminal=false",
+        ]
+        icon = os.path.join(HERE, "icon.png")
+        if os.path.isfile(icon):
+            lines.append(f"Icon={icon}")
+        lines.append("X-GNOME-Autostart-enabled=true")
+        with open(AUTOSTART_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    else:
+        try:
+            os.remove(AUTOSTART_PATH)
+        except OSError:
+            pass
+    return autostart_enabled()
+
+
+# ----------------------------------------------------------------- poller ----
+
+class Poller(threading.Thread):
+    """Deadline-based snapshot poller.
+
+    Light by design (the whole point of the background mode):
+      * ONE thread, one short-lived HTTP GET per tick, no busy loops —
+        it sleeps until the next deadline in <=250 ms slices.
+      * pause() zeroes network + CPU entirely (the GUI calls it when the
+        window is iconified); resume() polls immediately.
+      * If a fetch overruns the interval the next tick runs back-to-back
+        (same discipline the agent's own sampler uses), never drifting.
+    """
+
+    def __init__(self, get_target, fetch, on_snapshot, on_error, get_interval):
+        super().__init__(daemon=True, name="pulse-poller")
+        self._get_target = get_target
+        self._fetch = fetch
+        self._on_snapshot = on_snapshot
+        self._on_error = on_error
+        self._get_interval = get_interval
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._force = threading.Event()
+        self._next = 0.0
+
+    def run(self):
+        while not self._stop.is_set():
+            if self._pause.is_set():
+                self._stop.wait(0.25)
+                self._next = 0.0
+                self._force.clear()
+                continue
+            target = self._get_target()
+            if not target:
+                self._stop.wait(0.25)
+                self._next = 0.0
+                self._force.clear()
+                continue
+            now = time.monotonic()
+            if not self._force.is_set() and now < self._next:
+                self._stop.wait(min(0.25, max(0.0, self._next - now)))
+                continue
+            self._force.clear()
+            t0 = time.monotonic()
+            try:
+                snap = self._fetch(target["host"], target["port"], target["token"])
+                self._on_snapshot(snap)
+            except AgentError as exc:
+                self._on_error(exc)
+            except Exception as exc:  # never let the poller die
+                self._on_error(AgentError(-1, str(exc), f"Poller error: {exc}"))
+            interval = 3.0
+            try:
+                interval = max(0.5, float(self._get_interval()))
+            except Exception:
+                pass
+            # Deadline discipline: schedule from tick START, so a slow
+            # fetch makes the next tick run immediately instead of
+            # accumulating lag.
+            self._next = t0 + interval
+
+    def poll_now(self):
+        self._force.set()
+
+    def pause(self):
+        self._pause.set()
+
+    def resume(self):
+        self._pause.clear()
+        self._force.set()
+
+    def stop(self):
+        self._stop.set()
+        self._force.set()
+
+
+# ---------------------------------------------------------- headless modes ----
+
+def cmd_smoke(host=None, port=0, tok=None):
+    target = resolve_target(host, port, tok)
+    print(f"target: {target['host']}:{target['port']}")
+    client = AgentClient(target["host"], target["port"], target["token"])
+    try:
+        health = client.health()
+    except AgentError as exc:
+        print(f"FAIL /health: {exc.friendly}")
+        return 1
+    print(f"health: ok={health.get('ok')} version={health.get('version')} "
+          f"pcName={health.get('pcName')!r}")
+    if health.get("version") != PROTOCOL_VERSION:
+        print(f"note: agent speaks protocol v{health.get('version')}, "
+              f"this client targets v{PROTOCOL_VERSION}")
+    try:
+        snap = client.snapshot()
+    except AgentError as exc:
+        print(f"FAIL /snapshot: {exc.friendly}")
+        return 1
+    problems = validate_snapshot(snap)
+    cpu = snap.get("cpu", {})
+    gpu = snap.get("gpu")
+    mem = snap.get("memory", {})
+    dsk = snap.get("disk", {})
+    net = snap.get("network", {})
+    print(f"snapshot: {snap.get('pcName')!r} on {snap.get('osVersion')!r}")
+    print(f"  uptime   {fmt_uptime(snap.get('uptime', 0))}")
+    temp = cpu.get("temperature")
+    clock = cpu.get("clockSpeed")
+    print(f"  cpu      {cpu.get('usage')}%  "
+          f"temp={'n/a' if temp is None else fmt_celsius(temp)}  "
+          f"clock={'n/a' if clock is None else fmt_ghz(clock)}  "
+          f"cores={cpu.get('cores')}")
+    if gpu:
+        gtemp = gpu.get("temperature")
+        print(f"  gpu      {gpu.get('usage')}%  "
+              f"temp={'n/a' if gtemp is None else fmt_celsius(gtemp)}  "
+              f"{fmt_vram(gpu.get('memoryUsedGB', 0), gpu.get('memoryTotalGB', 0))}  "
+              f"{gpu.get('name')!r}")
+    else:
+        print("  gpu      (no GPU sensor)")
+    print(f"  memory   {fmt_mem_string(mem.get('usedGB', 0), mem.get('totalGB', 0))}")
+    print(f"  disk     {fmt_disk_size(dsk.get('usedGB', 0), dsk.get('totalGB', 0))}  "
+          f"R {fmt_mb_s(dsk.get('readMBs', 0))}  W {fmt_mb_s(dsk.get('writeMBs', 0))}")
+    print(f"  network  down {fmt_kb_s(net.get('downloadKBs', 0))}  "
+          f"up {fmt_kb_s(net.get('uploadKBs', 0))}")
+    print(f"  processes {len(snap.get('processes', []))}")
+    if problems:
+        print(f"FAIL: {len(problems)} shape problem(s):")
+        for p in problems[:20]:
+            print(f"  - {p}")
+        return 1
+    print("PASS: /health + /snapshot match PROTOCOL.md v1")
+    return 0
+
+
+def cmd_scan(port=8770):
+    nets = local_networks()
+    hosts = sum(1 for net in nets for _ in net.hosts())
+    print(f"scanning {hosts} host(s) on {len(nets)} network(s) for :{port} agents…")
+    found = scan_lan(port)
+    if not found:
+        print("none found — is an agent running? (check the Setup panel)")
+        return 0
+    for r in found:
+        print(f"  {r['pcName']} @ {r['host']}:{port}")
+    print(f"{len(found)} agent(s) found")
+    return 0
+
+
+def cmd_poll_only(host=None, port=0, tok=None, once=False, interval=None):
+    target = resolve_target(host, port, tok)
+    if interval is None:
+        interval = load_config().get("interval", DEFAULT_CONFIG["interval"])
+    interval = max(0.5, float(interval))
+    client = AgentClient(target["host"], target["port"], target["token"])
+    print(f"polling {target['host']}:{target['port']} every {interval:g}s "
+          f"(Ctrl-C to stop)")
+    last_beat = 0.0
+    try:
+        while True:
+            t0 = time.monotonic()
+            try:
+                snap = client.snapshot()
+                bad = validate_snapshot(snap)
+                if once or time.monotonic() - last_beat >= 30:
+                    last_beat = time.monotonic()
+                    cpu = snap.get("cpu", {})
+                    gpu = snap.get("gpu") or {}
+                    temp = cpu.get("temperature")
+                    gtemp = gpu.get("temperature") if gpu else None
+                    line = (f"{time.strftime('%H:%M:%S')}  "
+                            f"cpu {cpu.get('usage')}%"
+                            f"{' (n/a)' if temp is None else ' ' + fmt_celsius(temp)}")
+                    if gpu:
+                        line += (f"  gpu {gpu.get('usage')}%"
+                                 f"{' (n/a)' if gtemp is None else ' ' + fmt_celsius(gtemp)}")
+                    line += f"  procs {len(snap.get('processes', []))}"
+                    if bad:
+                        line += f"  [shape: {len(bad)} problem(s)]"
+                    print(line, flush=True)
+                    if once:
+                        return 0
+            except AgentError as exc:
+                print(f"{time.strftime('%H:%M:%S')}  error: {exc.friendly}", flush=True)
+            wait = max(0.25, interval - (time.monotonic() - t0))
+            time.sleep(wait)
+    except KeyboardInterrupt:
+        print("stopped")
+        return 0
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(prog="pulse_core", description=__doc__.splitlines()[0])
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--smoke", action="store_true",
+                      help="health + strict snapshot decode, then exit")
+    mode.add_argument("--scan", action="store_true", help="LAN sweep, then exit")
+    mode.add_argument("--poll-only", action="store_true",
+                      help="minimal headless poller (no GTK)")
+    ap.add_argument("--host")
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--token")
+    ap.add_argument("--interval", type=float)
+    ap.add_argument("--once", action="store_true", help="with --poll-only: one shot")
+    args = ap.parse_args(argv)
+    if args.smoke:
+        return cmd_smoke(args.host, args.port, args.token)
+    if args.scan:
+        return cmd_scan(args.port or DEFAULT_CONFIG["port"])
+    return cmd_poll_only(args.host, args.port, args.token,
+                         once=args.once, interval=args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
