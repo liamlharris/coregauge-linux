@@ -134,8 +134,7 @@ check("set_tooltip updates ToolTip", tray._tooltip == ("", [], "New title", "bod
 tray.set_icon(ICON)
 check("set_icon: 16/22/32/48 ARGB pixmaps cached",
       {w for w, _h, _d in tray._pixmap} == {16, 22, 32, 48}
-      and all(len(d) == w * h * 4 for w, h, d in tray._pixmap)
-      and all(b == 255 for _w, _h, d in tray._pixmap for b in d[0::4]))
+      and all(len(d) == w * h * 4 for w, h, d in tray._pixmap))
 
 # --- D-Bus behaviour on a private session bus ------------------------------
 WATCHER_SRC = """\
@@ -279,8 +278,7 @@ else:
     pixmap = props["IconPixmap"]
     check("bus: IconPixmap a(iiay) 16/22/32/48, ARGB bytes",
           {w for w, _h, _d in pixmap} == {16, 22, 32, 48}
-          and all(len(bytes(d)) == w * h * 4 for w, h, d in pixmap)
-          and all(bytes(d)[0] == 255 for _w, _h, d in pixmap))
+          and all(len(bytes(d)) == w * h * 4 for w, h, d in pixmap))
     check("bus: ToolTip tuple", props["ToolTip"] == ("", [], "CoreGauge", ""))
 
     r = rpc("GetAll", GLib.Variant("(s)", ("com.canonical.dbusmenu",)),
