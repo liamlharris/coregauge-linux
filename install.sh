@@ -3,6 +3,7 @@
 #
 #   ./install.sh                  install/update + start the service
 #   ./install.sh --allow-firewall open the agent port in ufw/firewalld without prompting
+#   ./install.sh --install-qr     install qrencode for QR pairing without prompting
 #   ./install.sh --uninstall      stop + remove the service (keeps config.json)
 #
 # What it does:
@@ -14,19 +15,22 @@
 #      Restart=always, enables it, and enables login-linger so it starts
 #      at boot without you logging in
 #   4. detects ufw/firewalld and offers to open the port for LAN access
+#   5. optionally installs qrencode for QR code pairing in the GUI
 #
 # Requirements: python3 >= 3.9 (stdlib only — no pip packages), systemd
-# user session. No root needed anywhere (sudo only for the optional firewall rule).
+# user session. No root needed anywhere (sudo only for optional firewall/QR steps).
 set -euo pipefail
 
 ALLOW_FIREWALL=0
+INSTALL_QR=0
 UNINSTALL=0
 for arg in "$@"; do
     case "$arg" in
         --allow-firewall) ALLOW_FIREWALL=1 ;;
+        --install-qr) INSTALL_QR=1 ;;
         --uninstall) UNINSTALL=1 ;;
         -h|--help)
-            sed -n '2,18p' "${BASH_SOURCE[0]}"
+            sed -n '2,20p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -211,6 +215,43 @@ if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
     fi
 elif [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 1 ]; then
     say "Firewall (${FW_NAME}) already allows port ${PORT}/tcp"
+fi
+
+# ---------- optional QR code tool (qrencode) ----------
+if ! command -v qrencode >/dev/null 2>&1 && ! "$PY" -c 'import qrcode' >/dev/null 2>&1; then
+    QR_CMD=""
+    if command -v pacman >/dev/null 2>&1; then
+        QR_CMD="sudo pacman -S --needed qrencode"
+    elif command -v apt-get >/dev/null 2>&1; then
+        QR_CMD="sudo apt-get install -y qrencode"
+    elif command -v dnf >/dev/null 2>&1; then
+        QR_CMD="sudo dnf install -y qrencode"
+    elif command -v zypper >/dev/null 2>&1; then
+        QR_CMD="sudo zypper install -y qrencode"
+    elif command -v apk >/dev/null 2>&1; then
+        QR_CMD="sudo apk add libqrencode-tools"
+    fi
+    if [ -n "$QR_CMD" ]; then
+        if [ "$INSTALL_QR" -eq 1 ]; then
+            say "Installing qrencode for QR code pairing (--install-qr)"
+            sh -c "$QR_CMD" || warn "Failed — install manually: $QR_CMD"
+        elif [ -t 0 ]; then
+            read -r -p "Install qrencode for QR code pairing in the GUI? [Y/n]: " qr_choice || qr_choice="n"
+            case "$qr_choice" in
+                ""|y|Y|yes|YES)
+                    say "Running: $QR_CMD"
+                    sh -c "$QR_CMD" || warn "Failed — install manually: $QR_CMD"
+                    ;;
+                *)
+                    say "Skipped qrencode. Install later for QR pairing: $QR_CMD"
+                    ;;
+            esac
+        else
+            say "Optional: install qrencode for QR code pairing: $QR_CMD"
+        fi
+    else
+        say "Optional: install qrencode (or: python3 -m pip install --user qrcode pillow) for QR code pairing"
+    fi
 fi
 
 sleep 1.5

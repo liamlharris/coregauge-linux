@@ -1521,8 +1521,21 @@ class CoreGaugeUI:
                 if qr_widget is not None:
                     pair_row.pack_start(qr_widget, False, False, 0)
                 else:
+                    import shutil
+                    if shutil.which("pacman"):
+                        qr_cmd = "sudo pacman -S qrencode"
+                    elif shutil.which("apt-get") or shutil.which("apt"):
+                        qr_cmd = "sudo apt install qrencode"
+                    elif shutil.which("dnf"):
+                        qr_cmd = "sudo dnf install qrencode"
+                    elif shutil.which("zypper"):
+                        qr_cmd = "sudo zypper install qrencode"
+                    elif shutil.which("apk"):
+                        qr_cmd = "sudo apk add libqrencode-tools"
+                    else:
+                        qr_cmd = "install qrencode"
                     qr_hint = self._label(
-                        "QR unavailable\n(sudo apt install qrencode)", "caption")
+                        f"QR unavailable\n({qr_cmd})", "caption")
                     qr_hint.set_justify(Gtk.Justification.CENTER)
                     qr_hint.set_valign(Gtk.Align.CENTER)
                     qr_hint.set_size_request(128, 128)
