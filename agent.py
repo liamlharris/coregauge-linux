@@ -4,7 +4,7 @@ CoreGauge Linux Agent — live PC stats + process/power control over LAN HTTP.
 
 Part of the CoreGauge project (cross-platform PC monitor). Protocol spec:
 PROTOCOL.md (wire contract is IDENTICAL to the Windows agent — the iPhone
-app, the Windows PulseWin GUI and the macOS menu bar app all consume it).
+app, the Windows CoreGauge GUI and the macOS menu bar app all consume it).
 Companion clients: CoreGauge macOS and Windows clients.
 
 Run:  python3 agent.py
@@ -969,7 +969,7 @@ class Sampler(threading.Thread):
     """
 
     def __init__(self, config: dict, clock=None):
-        super().__init__(daemon=True, name="pulse-sampler")
+        super().__init__(daemon=True, name="coregauge-sampler")
         self.config = config
         self.snapshot = None
         self.started = time.time()
@@ -1737,7 +1737,7 @@ class HistoryRecorder(threading.Thread):
 
     def __init__(self, sampler, config: dict, agent_id: str, directory=None,
                  wall=None, mono=None):
-        super().__init__(daemon=True, name="pulse-history")
+        super().__init__(daemon=True, name="coregauge-history")
         # Injectable clocks (amendment 11): tests drive wall + monotonic
         # together and never sleep 15 s. Defaults are the real clocks.
         self._wall = wall or time.time
@@ -2363,7 +2363,7 @@ def sampler_watchdog(is_alive, restart, sleep=time.sleep, interval=15.0,
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "PulseAgent/1"
+    server_version = "CoreGaugeAgent/1"
     protocol_version = "HTTP/1.1"
     timeout = 30          # slow-client protection: idle socket timeout per request
     MAX_BODY = 65536      # cap request body size
@@ -2728,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
         if not protected:
             cl = _read_file(f"/proc/{pid}/cmdline") or ""
             protected = ("supervise_agent.py" in cl
-                         or "pulse-supervisor" in cl)
+                         or "coregauge-supervisor" in cl or "pulse-supervisor" in cl)
         if protected:
             log(f"AUDIT KILL DENIED (supervision chain): pid={pid} name={name} from {self._client_ip()}")
             return 403, {"error": "the agent's supervisor is protected"}
@@ -2754,7 +2754,7 @@ class Handler(BaseHTTPRequestHandler):
         Windows uses shutdown.exe /s|/r /t <sec> and /a. Linux 'shutdown'
         only schedules in MINUTES, so second-granularity delays (the
         protocol's powerDelaySeconds, default 10) are implemented with:
-          1. systemd-run --unit=pulse-power-<action> --on-active=<delay>s
+          1. systemd-run --unit=coregauge-power-<action> --on-active=<delay>s
              shutdown -h|-r now   (preferred; survives agent restarts;
              cancel = systemctl cancel)
           2. fallback: a detached 'sh -c "sleep <delay>; shutdown ..."'
@@ -2834,7 +2834,7 @@ class Handler(BaseHTTPRequestHandler):
             #    units on some systemd builds (WSL), so LoadState is the
             #    only trustworthy "does this unit exist" probe.
             for act in ("shutdown", "restart"):
-                unit = f"pulse-power-{act}"
+                unit = f"coregauge-power-{act}"
                 try:
                     state = _run([systemctl_bin, "show", f"{unit}.timer",
                                   "--value", "--property=LoadState"])
@@ -2882,7 +2882,7 @@ class Handler(BaseHTTPRequestHandler):
         # so double requests never leak orphaned sleepers.
         self._cancel_pending_sleeper(self.server.sampler)
         flag = "-h" if action == "shutdown" else "-r"
-        unit = f"pulse-power-{action}"
+        unit = f"coregauge-power-{action}"
         try:
             res = _run([systemd_run_bin, "--unit", unit,
                         f"--on-active={delay}s", shutdown_bin, flag, "now"])
@@ -2916,7 +2916,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": f"power command failed: {e}"})
 
 
-class PulseServer(ThreadingHTTPServer):
+class CoreGaugeServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that routes request-handling errors to agent.log.
 
     socketserver's default handle_error prints a full traceback to stderr —
@@ -3323,7 +3323,7 @@ def main(argv=None):
 
     config = load_config()
     bind_host = config.get("bindHost", "0.0.0.0")
-    server = PulseServer((bind_host, int(config["port"])), Handler)
+    server = CoreGaugeServer((bind_host, int(config["port"])), Handler)
     server.config = config
     sampler = Sampler(config)
     server.sampler = sampler
@@ -3353,7 +3353,7 @@ def main(argv=None):
             target=_startup_update_check,
             args=(APP_VERSION, want_auto, _restart_after_update),
             daemon=True,
-            name="pulse-update-check",
+            name="coregauge-update-check",
         ).start()
 
     # /history recorder (PROTOCOL.md): own thread, own baselines. A sampler
@@ -3389,7 +3389,7 @@ def main(argv=None):
         target=sampler_watchdog,
         args=(lambda: server.sampler.is_alive(), _restart_sampler),
         kwargs={"interval": SAMPLER_WATCHDOG_INTERVAL},
-        daemon=True, name="pulse-sampler-watchdog")
+        daemon=True, name="coregauge-sampler-watchdog")
     watchdog.start()
 
     display_ip = lan_ip() if bind_host in ("0.0.0.0", "::", "") else bind_host

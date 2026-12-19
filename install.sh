@@ -1,22 +1,40 @@
 #!/usr/bin/env bash
-# Pulse agent installer — Linux (user-level, systemd).
+# CoreGauge agent installer — Linux (user-level, systemd).
 #
-#   ./install.sh              install/update + start the service
-#   ./install.sh --uninstall  stop + remove the service (keeps config.json)
+#   ./install.sh                  install/update + start the service
+#   ./install.sh --allow-firewall open the agent port in ufw/firewalld without prompting
+#   ./install.sh --uninstall      stop + remove the service (keeps config.json)
 #
 # What it does:
 #   1. copies agent.py + supervise_agent.py to ~/.local/share/pulse-agent
-#      (override with PULSE_INSTALL_DIR=/opt/pulse-agent etc.)
+#      (override with PULSE_INSTALL_DIR=/opt/coregauge-agent etc.)
 #   2. creates config.json there on first run (fresh random token; the file
 #      is NEVER overwritten on update, so your token survives)
 #   3. registers a systemd USER service (pulse-agent.service) with
 #      Restart=always, enables it, and enables login-linger so it starts
 #      at boot without you logging in
-#   4. hints about the firewall if ufw is active
+#   4. detects ufw/firewalld and offers to open the port for LAN access
 #
 # Requirements: python3 >= 3.9 (stdlib only — no pip packages), systemd
-# user session. No root needed anywhere (sudo only for the optional ufw rule).
+# user session. No root needed anywhere (sudo only for the optional firewall rule).
 set -euo pipefail
+
+ALLOW_FIREWALL=0
+UNINSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --allow-firewall) ALLOW_FIREWALL=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h|--help)
+            sed -n '2,18p' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg (try --help)" >&2
+            exit 1
+            ;;
+    esac
+done
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="${PULSE_INSTALL_DIR:-$HOME/.local/share/pulse-agent}"
@@ -50,7 +68,7 @@ EOF
 PORT="$(read_port)"
 
 # ---------- uninstall ----------
-if [ "${1:-}" = "--uninstall" ]; then
+if [ "$UNINSTALL" -eq 1 ]; then
     say "Stopping $UNIT_NAME"
     systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
     rm -f "$UNIT_DIR/$UNIT_NAME"
@@ -125,21 +143,74 @@ if ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q Linger=yes; 
     fi
 fi
 
-# ---------- firewall hint ----------
-# systemctl is-active works WITHOUT root; `ufw status` does not (it needs
-# sudo to read rules), so service state is the reliable non-root signal.
+# ---------- firewall check & optional setup ----------
+# systemctl is-active works WITHOUT root; checking existing rules uses sudo -n
+# so we never trigger an unexpected password prompt just to inspect status.
 FW_NAME=""
-FW_CMD=""
+FW_CMD_ALL=""
+FW_CMD_LAN=""
+FW_ALREADY_OPEN=0
 if systemctl is-active --quiet ufw 2>/dev/null; then
     FW_NAME="ufw"
-    FW_CMD="sudo ufw allow ${PORT}/tcp"
+    FW_CMD_LAN="sudo ufw allow from 192.168.0.0/16 to any port ${PORT} proto tcp"
+    FW_CMD_ALL="sudo ufw allow ${PORT}/tcp"
+    if sudo -n ufw status 2>/dev/null | grep -Eq "(^|[[:space:]])${PORT}/tcp([[:space:]]|$).*ALLOW"; then
+        FW_ALREADY_OPEN=1
+    fi
 elif systemctl is-active --quiet firewalld 2>/dev/null; then
     FW_NAME="firewalld"
-    FW_CMD="sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload"
+    FW_CMD_LAN="sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept' && sudo firewall-cmd --reload"
+    FW_CMD_ALL="sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload"
+    if sudo -n firewall-cmd --query-port="${PORT}/tcp" >/dev/null 2>&1; then
+        FW_ALREADY_OPEN=1
+    fi
 fi
-if [ -n "$FW_NAME" ]; then
-    warn "firewall detected (${FW_NAME}) — your phone needs this to reach the agent:"
-    warn "  ${FW_CMD}"
+
+if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
+    if [ "$ALLOW_FIREWALL" -eq 1 ]; then
+        say "Opening port ${PORT}/tcp in ${FW_NAME} (--allow-firewall)"
+        if [ "$FW_NAME" = "ufw" ]; then
+            sudo ufw allow "${PORT}/tcp"
+        else
+            sudo firewall-cmd --permanent --add-port="${PORT}/tcp" && sudo firewall-cmd --reload
+        fi
+    elif [ -t 0 ]; then
+        warn "Firewall detected (${FW_NAME}) — your phone needs port ${PORT}/tcp open to reach CoreGauge."
+        echo "  [1] Allow on local network only (192.168.0.0/16, recommended)"
+        echo "  [2] Allow on all interfaces (${PORT}/tcp)"
+        echo "  [3] Skip (configure manually later)"
+        read -r -p "Choose [1/2/3] (default 3): " fw_choice || fw_choice="3"
+        case "$fw_choice" in
+            1)
+                say "Applying LAN-only rule in ${FW_NAME}..."
+                if [ "$FW_NAME" = "ufw" ]; then
+                    sudo ufw allow from 192.168.0.0/16 to any port "${PORT}" proto tcp || warn "Failed — run manually: ${FW_CMD_LAN}"
+                else
+                    sudo firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept" && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_LAN}"
+                fi
+                ;;
+            2)
+                say "Opening port ${PORT}/tcp in ${FW_NAME}..."
+                if [ "$FW_NAME" = "ufw" ]; then
+                    sudo ufw allow "${PORT}/tcp" || warn "Failed — run manually: ${FW_CMD_ALL}"
+                else
+                    sudo firewall-cmd --permanent --add-port="${PORT}/tcp" && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_ALL}"
+                fi
+                ;;
+            *)
+                warn "Skipped firewall rule. To allow later, run:"
+                warn "  ${FW_CMD_LAN}   (LAN only, recommended)"
+                warn "  ${FW_CMD_ALL}   (all interfaces)"
+                ;;
+        esac
+    else
+        warn "firewall detected (${FW_NAME}) — your phone needs this to reach the agent:"
+        warn "  ${FW_CMD_LAN}   (LAN only, recommended)"
+        warn "  ${FW_CMD_ALL}   (all interfaces)"
+        warn "  (or re-run: ./install.sh --allow-firewall)"
+    fi
+elif [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 1 ]; then
+    say "Firewall (${FW_NAME}) already allows port ${PORT}/tcp"
 fi
 
 sleep 1.5
@@ -159,7 +230,7 @@ if ip and not ip.startswith("127."):
 EOF
 )"
     fi
-    say "pulse-agent is RUNNING"
+    say "CoreGauge agent is RUNNING"
     echo    "  health:   http://127.0.0.1:${PORT}/health"
     echo    "  LAN:      http://${LAN_IP:-<this-host>}:${PORT}/health"
     echo    "  token:    $DEST/config.json  (X-Pulse-Token header)"

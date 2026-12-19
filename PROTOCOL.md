@@ -349,7 +349,7 @@ zones, no WMI/perf-counter instances). The agent therefore reads
 `cpu.temperature` from an optional **elevated sidecar** (`sensor_sidecar.py`,
 127.0.0.1:8771, read-only, no auth) that bridges AMD's Ryzen Master SDK via
 AMD's own prebuilt CLI. Install once as admin: `tools\install-sidecar-task.ps1`
-(installs the signed AMD driver service + the `PulseSensorSidecar` logon task).
+(installs the signed AMD driver service + the `CoreGaugeSensorSidecar` logon task).
 When the sidecar or driver is absent, `cpu.temperature` is `null` — clients
 display "n/a". Wire protocol is unchanged; this is purely a data-source note.
 

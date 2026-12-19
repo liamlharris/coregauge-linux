@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CoreGauge for Linux — entry point.
 
-A lightweight GTK3 companion for Pulse agents (PROTOCOL.md v1 — the same
+A lightweight GTK3 companion for CoreGauge agents (PROTOCOL.md v1 — the same
 wire protocol the Windows agent, the Mac menu-bar app and the iPhone app
 speak). The look is the iPhone app's look, driven by theme.json at the
 repo root — the single source of truth shared by every platform.
@@ -16,7 +16,7 @@ Usage:
                                 a single fetch)
   pulse_gui.py --host H --port P --token ***
                                 seed the connection for this run
-                                (like the Mac app's -pulseHost args)
+                                (override saved connection settings)
 
 Lightweight contract: the window is the client — there is no daemon.
 Polling is one deadline-based thread that PAUSES completely while the
@@ -35,8 +35,8 @@ import pulse_core as core  # noqa: E402
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="pulse_gui",
-        description="CoreGauge for Linux — monitor a CoreGauge/Pulse agent "
+        prog="coregauge",
+        description="CoreGauge for Linux — monitor a CoreGauge agent "
                     "with the iPhone app's look.")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--smoke", action="store_true",

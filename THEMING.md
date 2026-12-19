@@ -1,9 +1,9 @@
 # Theming — one spec, every platform
 
-All Pulse clients share one design language. It is defined **once**, in
+All CoreGauge clients share one design language. It is defined **once**, in
 [`theme.json`](theme.json) at the repo root, and propagated to each
 platform with the two tools in [`tools/`](tools/). Never hard-code a
-Pulse color, radius, or threshold in platform code.
+CoreGauge color, radius, or threshold in platform code.
 
 ## The spec: `theme.json`
 
@@ -23,7 +23,7 @@ theme.json
                                    font sizes/weights (advisory)
 ```
 
-Token names are identical on every platform (the iOS `PulsePalette`
+Token names are identical on every platform (the iOS `CoreGaugePalette`
 fields use the same names — that is deliberate).
 
 ## Who consumes what
@@ -44,10 +44,10 @@ fields use the same names — that is deliberate).
 python3 tools/emit_theme.py            # or --format report|css|swift|slint
 
 # 3. adopt the artifacts
-#    iOS:     build/PulseTheme.generated.swift  -> replace the two
-#             `static let` blocks in pulse-ios/Pulse/Models/AppTheme.swift
-#    Windows: build/pulse-theme.generated.slint -> replace the pal-* lines
-#             and StatCard accents in pulse-win/ui/app.slint
+#    iOS:     build/CoreGaugeTheme.generated.swift  -> replace the two
+#             `static let` blocks in coregauge-ios/CoreGauge/Models/AppTheme.swift
+#    Windows: build/coregauge-theme.generated.slint -> replace the pal-* lines
+#             and StatCard accents in coregauge-win/ui/app.slint
 #    Linux:   nothing — it reads theme.json at runtime
 
 # 4. verify: every platform must agree with the spec
@@ -63,10 +63,10 @@ the checker compares them, so a half-applied theme update shows up as drift.
 - **`tools/emit_theme.py`** — reads the spec, writes to `build/` (never
   touches sibling repos):
   - `report` → `theme-report.txt` (token/threshold dump)
-  - `css` → `pulse-dark.css` / `pulse-light.css` (GTK3, same builder the
+  - `css` → `coregauge-dark.css` / `coregauge-light.css` (GTK3, same builder the
     GUI uses at runtime)
-  - `swift` → `PulseTheme.generated.swift` (drop-in palette blocks)
-  - `slint` → `pulse-theme.generated.slint` (drop-in property lines)
+  - `swift` → `CoreGaugeTheme.generated.swift` (drop-in palette blocks)
+  - `slint` → `coregauge-theme.generated.slint` (drop-in property lines)
 - **`tools/check_theme.py`** — parses the spec + each platform source and
   prints MATCH/DRIFT/MISSING per token with file+line numbers:
   - iOS: `Color(red:green:blue:)` constants + threshold `if` chains

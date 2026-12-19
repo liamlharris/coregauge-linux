@@ -6,7 +6,7 @@ Imported by pulse_gui.py only in GUI mode, so the headless modes
 
 The look is the iPhone app's look: same palette, same radii, same
 component geometry — all read at runtime from theme.json (the single
-source of truth shared by every Pulse platform; see tools/emit_theme.py).
+source of truth shared by every CoreGauge platform; see tools/emit_theme.py).
 
 Lightweight contract (the background-monitor promise):
   * polling lives in ONE deadline-based thread (pulse_core.Poller);
@@ -338,7 +338,7 @@ class MiniBar(Gtk.DrawingArea):
 
 # ------------------------------------------------------------------- UI ----
 
-class PulseUI:
+class CoreGaugeUI:
     def __init__(self, args, theme):
         self.args = args
         self.theme = theme
@@ -1520,6 +1520,13 @@ class PulseUI:
                 qr_widget = self._make_qr_widget(p_uri, 128)
                 if qr_widget is not None:
                     pair_row.pack_start(qr_widget, False, False, 0)
+                else:
+                    qr_hint = self._label(
+                        "QR unavailable\n(sudo apt install qrencode)", "caption")
+                    qr_hint.set_justify(Gtk.Justification.CENTER)
+                    qr_hint.set_valign(Gtk.Align.CENTER)
+                    qr_hint.set_size_request(128, 128)
+                    pair_row.pack_start(qr_hint, False, False, 0)
                 pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 pv.set_valign(Gtk.Align.CENTER)
                 pv.pack_start(self._label("MATCH CODE", "caption"), False, False, 0)
@@ -2177,6 +2184,6 @@ def _set_colored_text(label, text, color_hex):
 
 def run(args):
     theme = core.Theme.load()
-    PulseUI(args, theme)
+    CoreGaugeUI(args, theme)
     Gtk.main()
     return 0

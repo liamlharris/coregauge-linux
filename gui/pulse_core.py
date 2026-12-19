@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pulse for Linux — shared core (stdlib only, no GTK).
+"""CoreGauge for Linux — shared core (stdlib only, no GTK).
 
 Everything the GUI and the headless modes need that never touches the
 screen: config, theme tokens, the wire client, LAN scan, local-agent
@@ -49,7 +49,7 @@ AGENT_INSTALL_DIR = os.environ.get("PULSE_INSTALL_DIR") or os.path.join(
 AGENT_CONFIG_PATH = os.path.join(AGENT_INSTALL_DIR, "config.json")
 AGENT_SERVICE = "pulse-agent.service"
 AUTOSTART_DIR = os.path.join(os.path.expanduser("~"), ".config", "autostart")
-AUTOSTART_PATH = os.path.join(AUTOSTART_DIR, "pulse-gui.desktop")
+AUTOSTART_PATH = os.path.join(AUTOSTART_DIR, "coregauge.desktop")
 
 DEFAULT_CONFIG = {
     "host": "",            # empty = nothing configured yet
@@ -237,7 +237,7 @@ class Theme:
 
 
 # ------------------------------------------------------------- formatting ----
-# Mirrors pulse-ios Pulse/Models/SystemStats.swift `Format` exactly.
+# Mirrors coregauge-ios CoreGauge/Models/SystemStats.swift `Format` exactly.
 
 def fmt_percent(value):
     return f"{int(math.floor(value + 0.5))}%"
@@ -706,7 +706,7 @@ class Poller(threading.Thread):
     """
 
     def __init__(self, get_target, fetch, on_snapshot, on_error, get_interval):
-        super().__init__(daemon=True, name="pulse-poller")
+        super().__init__(daemon=True, name="coregauge-poller")
         self._get_target = get_target
         self._fetch = fetch
         self._on_snapshot = on_snapshot
@@ -884,7 +884,7 @@ def cmd_poll_only(host=None, port=0, tok=None, once=False, interval=None):
 
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(prog="pulse_core", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog="coregauge_core", description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke", action="store_true",
                       help="health + strict snapshot decode, then exit")

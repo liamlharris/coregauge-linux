@@ -1,7 +1,7 @@
 {
   "name": "CoreGauge design tokens",
   "version": 1,
-  "source": "pulse-ios Pulse/Models/AppTheme.swift + Views/Components/DesignSystem.swift + Views/PowerView.swift (single source of truth for all platforms)",
+  "source": "coregauge-ios CoreGauge/Models/AppTheme.swift + Views/Components/DesignSystem.swift + Views/PowerView.swift (single source of truth for all platforms)",
   "schemes": {
     "dark": {
       "background": "#000000",

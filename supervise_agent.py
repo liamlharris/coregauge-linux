@@ -1,4 +1,4 @@
-r"""Pulse agent supervisor (Linux/POSIX) — auto-restarts agent.py if it crashes
+r"""CoreGauge agent supervisor (Linux/POSIX) — auto-restarts agent.py if it crashes
 or is killed.
 
 Run THIS instead of agent.py for unattended operation:
