@@ -68,6 +68,7 @@ DEFAULT_CONFIG = {
     "historyEnabled": True,        # GET /history recording (PROTOCOL.md)
     "historyRetentionHours": 48,   # clamped 1..168 by NUMERIC_CONFIG
     "checkUpdates": True,
+    "autoUpdate": True,            # check once on startup and auto-apply newer releases
 }
 
 # Numeric config fields: (min, max, cast). Sanitized ONCE at load so no
@@ -84,7 +85,7 @@ NUMERIC_CONFIG = {
     "idleUpdateSeconds": (5.0, 86400.0, float),
     "historyRetentionHours": (1, 168, int),
 }
-BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates")
+BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates", "autoUpdate")
 
 
 def _sanitize_config(file_cfg: dict) -> dict:
@@ -2967,6 +2968,121 @@ def _validated_release_url(raw_url, repo: str = GITHUB_REPO) -> str:
     return fallback
 
 
+_ALLOWED_UPDATE_HOSTS = (
+    "api.github.com",
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+)
+_MAX_UPDATE_BYTES = 20 * 1024 * 1024  # 20 MB cap on release tarball
+_SELF_UPDATE_FILES = ("agent.py", "supervise_agent.py", "README.md", "PROTOCOL.md", "theme.json")
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").lower()
+    return h in ("127.0.0.1", "localhost", "::1") or h.startswith("127.")
+
+
+def _validate_download_url(raw_url: str, allow_loopback_http: bool = True):
+    """Return validated URL string if scheme/host are allowed for update fetches."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    url = raw_url.strip()
+    if any(c.isspace() for c in url):
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http":
+        if allow_loopback_http and _is_loopback_host(host):
+            return url
+        return None
+    if parsed.scheme != "https":
+        return None
+    if _is_loopback_host(host) and allow_loopback_http:
+        return url
+    if host in _ALLOWED_UPDATE_HOSTS or host.endswith(".githubusercontent.com"):
+        return url
+    return None
+
+
+def _build_update_opener(url: str):
+    parsed = urlparse(url)
+    if _is_loopback_host(parsed.hostname or ""):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def _download_update_bytes(url: str, max_bytes: int = _MAX_UPDATE_BYTES, timeout: float = 30.0) -> bytes:
+    """Download bounded bytes from a validated update URL."""
+    safe_url = _validate_download_url(url)
+    if not safe_url:
+        raise ValueError("untrusted update download URL")
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "Accept": "application/octet-stream, application/vnd.github+json",
+            "User-Agent": f"CoreGaugeLinux/{APP_VERSION}",
+        },
+    )
+    opener = _build_update_opener(safe_url)
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if not _validate_download_url(final_url):
+            raise ValueError("redirected to untrusted update host")
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("update download exceeds size limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_release_raw(current: str = APP_VERSION,
+                       repo: str = GITHUB_REPO,
+                       timeout: float = 5.0,
+                       api_url=None):
+    """Fetch GitHub Releases JSON (or PULSE_UPDATE_URL). Returns (status, info, raw_dict)."""
+    url = (api_url or os.environ.get("PULSE_UPDATE_URL") or "").strip()
+    if not url:
+        url = f"https://api.github.com/repos/{repo}/releases/latest"
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return ("error", "invalid update URL scheme", None)
+    opener = _build_update_opener(url)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"CoreGaugeLinux/{current}",
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(256 * 1024)
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return ("error", str(exc) or type(exc).__name__, None)
+    if not isinstance(data, dict):
+        return ("error", "unexpected response format", None)
+    if data.get("draft") or data.get("prerelease"):
+        return ("current", None, data)
+    tag = data.get("tag_name")
+    if not is_newer_version(current, tag):
+        return ("current", None, data)
+    ver_str = ".".join(str(p) for p in parse_semver(tag))
+    info = {
+        "version": ver_str,
+        "tag": tag,
+        "url": _validated_release_url(data.get("html_url"), repo=repo),
+    }
+    return ("update", info, data)
+
+
 def _fetch_release_update(current: str = APP_VERSION,
                           repo: str = GITHUB_REPO,
                           timeout: float = 5.0,
@@ -2975,43 +3091,9 @@ def _fetch_release_update(current: str = APP_VERSION,
 
     Returns ("update", {"version", "tag", "url"}), ("current", None), or ("error", msg).
     """
-    url = (api_url or os.environ.get("PULSE_UPDATE_URL") or "").strip()
-    if not url:
-        url = f"https://api.github.com/repos/{repo}/releases/latest"
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return ("error", "invalid update URL scheme")
-    host = (parsed.hostname or "").lower()
-    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("127."):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    else:
-        opener = urllib.request.build_opener()
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"PulseLinux/{current}",
-        },
-    )
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read(256 * 1024)
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        return ("error", str(exc) or type(exc).__name__)
-    if not isinstance(data, dict):
-        return ("error", "unexpected response format")
-    if data.get("draft") or data.get("prerelease"):
-        return ("current", None)
-    tag = data.get("tag_name")
-    if not is_newer_version(current, tag):
-        return ("current", None)
-    ver_str = ".".join(str(p) for p in parse_semver(tag))
-    return ("update", {
-        "version": ver_str,
-        "tag": tag,
-        "url": _validated_release_url(data.get("html_url"), repo=repo),
-    })
+    status, payload, _ = _fetch_release_raw(
+        current=current, repo=repo, timeout=timeout, api_url=api_url)
+    return (status, payload)
 
 
 def check_for_update(current: str = APP_VERSION,
@@ -3028,7 +3110,183 @@ def check_for_update(current: str = APP_VERSION,
     return payload if status == "update" else None
 
 
-def _startup_update_check(current: str = APP_VERSION):
+def _parse_sha256sums(text: str, asset_name: str):
+    """Return expected lowercase hex digest for *asset_name* from SHA256SUMS text."""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].strip().lower()
+        name = parts[-1].lstrip("*").strip()
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            if name == asset_name or os.path.basename(name) == asset_name:
+                return digest
+    return None
+
+
+def _extract_update_files(tar_bytes: bytes, staging_dir: str) -> dict:
+    """Safely extract allowed agent files from *tar_bytes* into *staging_dir*.
+
+    Rejects path traversal, absolute paths, symlinks, hardlinks, and special
+    files. Never touches config.json, logs, or history data.
+    """
+    import io
+    import tarfile
+
+    allowed = set(_SELF_UPDATE_FILES)
+    found = {}
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            # Reject symlinks, hardlinks, devices, FIFOs
+            if not member.isfile():
+                continue
+            raw_name = member.name.replace("\\", "/")
+            if raw_name.startswith("/") or raw_name.startswith("\\"):
+                raise ValueError(f"unsafe absolute path in update archive: {raw_name}")
+            parts = [p for p in raw_name.split("/") if p and p != "."]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"unsafe path traversal in update archive: {raw_name}")
+            # Allow either root-level files or a single top-level directory (GitHub tarballs)
+            if len(parts) == 1:
+                rel_name = parts[0]
+            elif len(parts) == 2:
+                rel_name = parts[1]
+            else:
+                continue
+            if rel_name not in allowed:
+                continue
+            if member.size > 5 * 1024 * 1024:
+                raise ValueError(f"unexpectedly large file in archive: {rel_name}")
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                continue
+            dst = os.path.join(staging_dir, rel_name)
+            with open(dst, "wb") as out:
+                out.write(fobj.read())
+            found[rel_name] = dst
+    return found
+
+
+def perform_self_update(current: str = APP_VERSION,
+                        repo: str = GITHUB_REPO,
+                        target_dir: str = HERE,
+                        timeout: float = 15.0,
+                        api_url=None):
+    """Check GitHub Releases once and safely apply a newer release in-place.
+
+    Returns:
+      ("updated", {"version", "tag", "url", "files", "checksumVerified"})
+      ("current", None)
+      ("error", reason_str)
+    Never overwrites config.json, agent_id.json, history/, or logs.
+    """
+    import hashlib
+    import py_compile
+    import tempfile
+
+    status, info, data = _fetch_release_raw(
+        current=current, repo=repo, timeout=min(timeout, 10.0), api_url=api_url)
+    if status != "update":
+        return (status, info)
+
+    assets = data.get("assets") if isinstance(data.get("assets"), list) else []
+    tar_url = None
+    tar_name = None
+    sums_url = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        dl = asset.get("browser_download_url")
+        if name.endswith(".tar.gz") and dl and not tar_url:
+            tar_url = dl
+            tar_name = name
+        elif name in ("SHA256SUMS", "SHA256SUMS.txt") and dl and not sums_url:
+            sums_url = dl
+    if not tar_url:
+        tar_url = data.get("tarball_url")
+        tar_name = f"{info['tag']}.tar.gz"
+    if not tar_url:
+        return ("error", "release has no downloadable tarball")
+
+    try:
+        tar_bytes = _download_update_bytes(tar_url, timeout=timeout)
+    except Exception as exc:
+        return ("error", f"download failed: {exc}")
+
+    checksum_verified = False
+    if sums_url:
+        try:
+            sums_bytes = _download_update_bytes(sums_url, max_bytes=256 * 1024, timeout=timeout)
+            expected = _parse_sha256sums(sums_bytes.decode("utf-8", "replace"), tar_name or "")
+            if not expected:
+                return ("error", f"no SHA-256 entry for {tar_name} in SHA256SUMS")
+            actual = hashlib.sha256(tar_bytes).hexdigest()
+            if not hmac.compare_digest(actual, expected):
+                return ("error", "SHA-256 checksum mismatch")
+            checksum_verified = True
+        except Exception as exc:
+            return ("error", f"checksum verification failed: {exc}")
+
+    with tempfile.TemporaryDirectory(prefix="coregauge-update-") as staging:
+        try:
+            extracted = _extract_update_files(tar_bytes, staging)
+        except Exception as exc:
+            return ("error", f"archive rejected: {exc}")
+        if "agent.py" not in extracted:
+            return ("error", "release archive missing agent.py")
+        # Syntax-check Python files before touching the live install
+        for py_name in ("agent.py", "supervise_agent.py"):
+            if py_name in extracted:
+                try:
+                    py_compile.compile(extracted[py_name], doraise=True)
+                except Exception as exc:
+                    return ("error", f"syntax check failed for {py_name}: {exc}")
+
+        # Atomically replace each file in target_dir (never touches config/data)
+        updated_files = []
+        try:
+            for name, src_path in sorted(extracted.items()):
+                dst_path = os.path.join(target_dir, name)
+                fd, tmp_path = tempfile.mkstemp(prefix=f".{name}.upd-", dir=target_dir)
+                try:
+                    with os.fdopen(fd, "wb") as dst_f, open(src_path, "rb") as src_f:
+                        dst_f.write(src_f.read())
+                    os.chmod(tmp_path, 0o644)
+                    os.replace(tmp_path, dst_path)
+                    updated_files.append(name)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+        except Exception as exc:
+            return ("error", f"failed to apply update: {exc}")
+
+    result = dict(info)
+    result["files"] = updated_files
+    result["checksumVerified"] = checksum_verified
+    return ("updated", result)
+
+
+def _startup_update_check(current: str = APP_VERSION,
+                          auto_update: bool = True,
+                          on_updated=None):
+    if auto_update:
+        status, info = perform_self_update(current=current)
+        if status == "updated":
+            chk = "sha256 verified" if info.get("checksumVerified") else "github tarball"
+            log(f"INFO: auto-updated CoreGauge Linux to v{info['version']} "
+                f"({chk}, files={','.join(info.get('files', []))}) — restarting")
+            if on_updated is not None:
+                on_updated(info)
+        elif status == "error":
+            log(f"update check/apply skipped ({info})")
+        return
     info = check_for_update(current=current)
     if info:
         log(f"INFO: CoreGauge Linux v{info['version']} available ({info['url']})")
@@ -3039,6 +3297,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="CoreGauge Linux Agent")
     ap.add_argument("--check-update", action="store_true",
                     help="check GitHub Releases for a newer version and exit")
+    ap.add_argument("--self-update", action="store_true",
+                    help="check GitHub Releases and apply a newer version in-place")
     args = ap.parse_args(argv)
     if args.check_update:
         status, payload = _fetch_release_update()
@@ -3049,6 +3309,17 @@ def main(argv=None):
         else:
             print(f"Update check unavailable ({payload}); current version is v{APP_VERSION}.")
         return 0
+    if args.self_update:
+        status, payload = perform_self_update()
+        if status == "updated":
+            chk = "sha256 verified" if payload.get("checksumVerified") else "no checksum asset"
+            print(f"Updated to CoreGauge Linux v{payload['version']} ({chk}).")
+            return 0
+        if status == "current":
+            print(f"CoreGauge Linux v{APP_VERSION} is already up to date.")
+            return 0
+        print(f"Update failed: {payload}")
+        return 1
 
     config = load_config()
     bind_host = config.get("bindHost", "0.0.0.0")
@@ -3058,11 +3329,29 @@ def main(argv=None):
     server.sampler = sampler
     sampler.start()
 
-    if (config.get("checkUpdates", True)
-            and os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower() in ("", "0", "false", "no")):
+    update_flag = os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower()
+    no_auto_flag = os.environ.get("PULSE_NO_AUTO_UPDATE", "").strip().lower()
+    want_check = (config.get("checkUpdates", True)
+                  and update_flag in ("", "0", "false", "no"))
+    want_auto = (config.get("autoUpdate", True)
+                 and no_auto_flag in ("", "0", "false", "no"))
+
+    def _restart_after_update(_info):
+        try:
+            rec = getattr(server, "history", None)
+            if rec is not None:
+                rec.stop()
+        except Exception:
+            pass
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+
+    if want_check:
         threading.Thread(
             target=_startup_update_check,
-            args=(APP_VERSION,),
+            args=(APP_VERSION, want_auto, _restart_after_update),
             daemon=True,
             name="pulse-update-check",
         ).start()

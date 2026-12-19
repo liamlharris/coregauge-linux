@@ -111,7 +111,7 @@ try:
     check("Accept header set",
           _MockState.last_headers.get("accept") == "application/vnd.github+json")
     check("User-Agent header set",
-          _MockState.last_headers.get("user-agent") == "PulseLinux/1.0.0")
+          _MockState.last_headers.get("user-agent") == "CoreGaugeLinux/1.0.0")
 
     # 3b. Untrusted html_url falls back to releases/latest
     _MockState.body = json.dumps({
