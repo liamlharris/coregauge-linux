@@ -2066,8 +2066,21 @@ class CoreGaugeUI:
     # ------------------------------------------------------- lifecycle ----
 
     def _build_tray(self):
-        """Create a system tray / taskbar indicator (AppIndicator3 or Gtk.StatusIcon)."""
+        """Create a system tray indicator (native SNI tray, else Gtk.StatusIcon)."""
         icon_path = os.path.join(core.HERE, "icon.png")
+        try:
+            import tray_sni
+            tray = tray_sni.SNITray(
+                "coregauge", "CoreGauge", icon_path,
+                self._toggle_window, self._quit_app)
+            if tray.start():
+                self._tray = tray
+                self._tray_available = True
+                return
+        except Exception:
+            pass
+
+        # legacy X11 fallback: Gtk.StatusIcon (XEmbed systray, no watcher needed)
         menu = Gtk.Menu()
         show_item = Gtk.MenuItem(label="Show / Hide CoreGauge")
         show_item.connect("activate", lambda *_: self._toggle_window())
@@ -2078,24 +2091,6 @@ class CoreGaugeUI:
         menu.append(quit_item)
         menu.show_all()
         self._tray_menu = menu
-
-        for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
-            try:
-                gi.require_version(ns, "0.1")
-                mod = __import__(f"gi.repository.{ns}", fromlist=[ns])
-                ind = mod.Indicator.new(
-                    "coregauge",
-                    icon_path if os.path.isfile(icon_path) else "utilities-system-monitor",
-                    mod.IndicatorCategory.APPLICATION_STATUS,
-                )
-                ind.set_status(mod.IndicatorStatus.ACTIVE)
-                ind.set_title("CoreGauge")
-                ind.set_menu(menu)
-                self._tray = ind
-                self._tray_available = True
-                return
-            except Exception:
-                continue
 
         try:
             if os.path.isfile(icon_path):
@@ -2136,7 +2131,16 @@ class CoreGaugeUI:
     def _quit_app(self):
         self._quitting = True
         self.poller.stop()
+        self._stop_tray()
         self.win.destroy()
+
+    def _stop_tray(self):
+        tray, self._tray = self._tray, None
+        if tray is not None and hasattr(tray, "stop"):
+            try:
+                tray.stop()  # unregister SNI objects so panels drop the icon
+            except Exception:
+                pass
 
     def _on_window_state(self, window, event):
         iconified = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
@@ -2148,6 +2152,7 @@ class CoreGaugeUI:
 
     def _on_destroy(self, window):
         self.poller.stop()
+        self._stop_tray()
         Gtk.main_quit()
 
     def _take_shot(self):

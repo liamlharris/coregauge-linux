@@ -28,9 +28,13 @@ python3 gui/pulse_gui.py --setup                  # open Setup directly
 python3 gui/pulse_gui.py --start-minimized        # start hidden in system tray
 ```
 
-- **System tray** — lives in the taskbar/notification area (`AppIndicator3` /
-  `Gtk.StatusIcon`); closing the window hides to tray and pauses polling,
-  left-click/menu toggles the window, Quit exits cleanly (`--no-tray` disables).
+- **System tray** — native StatusNotifierItem (SNI) + DBusMenu over D-Bus
+  (`gui/tray_sni.py`): zero libayatana-appindicator dependency, zero
+  deprecation warnings; works on KDE Plasma 6 (Wayland), GNOME, Waybar,
+  Hyprland/Sway, XFCE, Cinnamon, MATE, with `Gtk.StatusIcon` kept as an
+  X11 fallback. Closing the window hides to tray and pauses polling,
+  left-click/menu toggles the window, Quit exits cleanly (`--no-tray`
+  disables). The tray icon re-appears automatically when the panel restarts.
 - **Setup dialog** — host/port/token, Test connection, Scan LAN (:8770
   sweep), this-PC agent panel, poll interval, Dark/Light, launch-at-login.
   Persists to `~/.config/coregauge/config.json` (`chmod 600`, reads legacy `~/.config/pulse-gui/config.json`).
