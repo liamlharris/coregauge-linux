@@ -24,6 +24,9 @@ _tmpdir = tempfile.mkdtemp(prefix="pulse_upd_test_")
 agent.LOG_PATH = os.path.join(_tmpdir, "test-agent.log")
 core.CONFIG_DIR = os.path.join(_tmpdir, "gui-cfg")
 core.CONFIG_PATH = os.path.join(core.CONFIG_DIR, "config.json")
+# load_config() falls back to the legacy path when CONFIG_PATH is absent —
+# isolate that too, or a real ~/.config/pulse-gui/config.json leaks in.
+core.LEGACY_CONFIG_PATH = os.path.join(_tmpdir, "gui-cfg-legacy", "config.json")
 
 PASS = 0
 
