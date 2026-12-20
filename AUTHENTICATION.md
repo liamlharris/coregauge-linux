@@ -47,6 +47,11 @@ link and QR — terminal only, never `agent.log`:
   direct-LAN pairing from the QR alone.
 - `code` — the 4-digit code the user matches in the app while pairing.
 
+`code=` has two meanings. In a LAN link (no `relay=`/`deviceToken=`) it is
+the deterministic hash of `host:port:token` and clients reject a mismatch.
+In a `--relay-pair` link (both `relay=` and `deviceToken=` present) it is a
+random PIN; clients skip the hash check and just show it for matching.
+
 **The link and QR are secrets** — they carry the LAN token and the device
 token. Treat them like passwords.
 

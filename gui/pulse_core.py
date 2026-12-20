@@ -106,6 +106,9 @@ def parse_pair_uri(raw):
         raise ValueError("Missing or invalid port")
     if not host or not token:
         raise ValueError("Missing host or token")
+    if qs.get("relay") and qs.get("deviceToken"):
+        # agent --relay-pair link: code= is a random PIN to match, not the LAN hash
+        return {"host": host, "port": port, "token": token, "code": code_in, "name": name}
     expected = pair_code(host, port, token)
     if code_in and code_in != expected:
         raise ValueError("4-digit code mismatch — verify pairing link")
