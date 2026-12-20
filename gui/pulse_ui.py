@@ -627,7 +627,9 @@ class CoreGaugeUI:
             NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
         lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
         lbl.set_text(text)
-        box.show()
+        # The box is no_show_all (so window show_all skips it) — plain
+        # box.show() would leave the dot/label children hidden: empty capsule.
+        box.show_all()
 
     def _make_temp_pill(self):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
