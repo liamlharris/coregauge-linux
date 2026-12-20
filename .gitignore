@@ -35,3 +35,5 @@ soak_result.txt
 Thumbs.db
 .vscode/
 .idea/
+# relay agent secret (per-machine)
+relay_secret.json

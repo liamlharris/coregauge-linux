@@ -1,0 +1,112 @@
+"""Relay transport test: a stdlib fake relay (RFC6455 server side) drives a real
+agent over WSS-less loopback. Asserts: register+connect, frames replay through the
+real handler (auth 401, kill 403 when disabled / 200 + AUDIT when enabled), reconnect
+after the relay drops, no secret in agent.log, and ZERO relay traffic when relayEnabled=false."""
+import base64, hashlib, json, os, socket, subprocess, sys, threading, time
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+import agent as A
+import testkit
+
+PORT, RPORT, TOK = 8793, 8794, "tok-relay-test"
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+PASS = 0
+def check(name, cond, info=""):
+    global PASS
+    assert cond, f"FAIL: {name} {info}"
+    PASS += 1; print("  ok:", name)
+
+class FakeRelay:
+    def __init__(self):
+        self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
+        self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
+        self.cv = threading.Condition(); self.replies = {}
+        threading.Thread(target=self._accept, daemon=True).start()
+    def _accept(self):
+        while True:
+            try: c, _ = self.srv.accept()
+            except OSError: return
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+    def _serve(self, c):
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data: data += c.recv(4096)
+            head, _, rest = data.partition(b"\r\n\r\n")
+            line, *hl = head.decode().split("\r\n")
+            h = {k.lower(): v for k, v in (x.split(": ", 1) for x in hl)}
+            if line.startswith("POST /agent/register"):
+                n = int(h["content-length"])
+                while len(rest) < n: rest += c.recv(4096)
+                self.registers += 1
+                body = json.dumps({"ok": True, "agentSecret": "s" * 64}).encode()
+                c.sendall(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+                c.close(); return
+            self.auth = (h.get("authorization"), h.get("x-agent-id"))
+            if h.get("authorization") != "Bearer " + "s" * 64:
+                c.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"); c.close(); return
+            acc = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + GUID).encode()).digest()).decode()
+            c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            self.sock = c; self.conns += 1
+            while True:
+                op, d = A._ws_recv(c, 600)
+                if op == 9: A._ws_send(c, 10, d, mask=False)
+                elif op == 1:
+                    r = json.loads(d)
+                    with self.cv: self.replies[r["id"]] = r; self.cv.notify_all()
+        except (OSError, ConnectionError, ValueError): pass
+    def call(self, method, path, headers=None, body=""):
+        rid = os.urandom(4).hex()
+        A._ws_send(self.sock, 1, json.dumps({"id": rid, "method": method, "path": path, "headers": headers or {}, "body": body}).encode(), mask=False)
+        with self.cv:
+            self.cv.wait_for(lambda: rid in self.replies, 8)
+        return self.replies[rid]
+    def drop(self):
+        s, self.sock = self.sock, None; s.shutdown(socket.SHUT_RDWR); s.close()
+    def wait_conns(self, n, t=15):
+        end = time.time() + t
+        while time.time() < end and self.conns < n: time.sleep(0.1)
+        return self.conns >= n
+
+def log_of(tmp):
+    try: return open(os.path.join(tmp, "agent.log"), encoding="utf-8").read()
+    except OSError: return ""
+
+fr = FakeRelay()
+# --- relayEnabled=false: zero relay traffic -----------------------------
+tmp, proc = testkit.start_agent(os.path.join(HERE, "agent.py"), PORT, TOK, prefix="pulse_relay_off_",
+    config={"relayUrl": f"http://127.0.0.1:{RPORT}"}, wait_snapshot=True)
+time.sleep(3)
+check("relayEnabled=false: no connect, no register", fr.conns == 0 and fr.registers == 0)
+check("relayEnabled=false: no relay secret file", not os.path.exists(os.path.join(tmp, "relay_secret.json")))
+testkit.stop_agent(tmp, proc)
+# --- enabled ---------------------------------------------------------------
+tmp, proc = testkit.start_agent(os.path.join(HERE, "agent.py"), PORT, TOK, prefix="pulse_relay_on_",
+    config={"relayEnabled": True, "enableKill": True, "relayUrl": f"http://127.0.0.1:{RPORT}"}, wait_snapshot=True)
+victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+try:
+    check("registers once + connects", fr.wait_conns(1) and fr.registers == 1)
+    aid = json.load(open(os.path.join(tmp, "agent_id.json")))["agentId"]
+    check("connect sends X-Agent-Id (agent_id.json) + bearer", fr.auth == ("Bearer " + "s" * 64, aid), fr.auth)
+    check("secret file is 0600", oct(os.stat(os.path.join(tmp, "relay_secret.json")).st_mode & 0o777) == "0o600")
+    r = fr.call("GET", "/snapshot?limit=5", {"X-Pulse-Token": TOK})
+    check("snapshot via relay -> 200 real snapshot", r["status"] == 200 and "cpu" in json.loads(r["body"]), r)
+    r = fr.call("GET", "/snapshot", {"X-Pulse-Token": "wrong"})
+    check("bad token -> 401 from agent's own auth", r["status"] == 401, r)
+    r = fr.call("GET", "/snapshot")
+    check("missing token -> 401", r["status"] == 401, r)
+    r = fr.call("POST", "/processes/kill", {"X-Pulse-Token": TOK, "Content-Type": "application/json"}, json.dumps({"pid": 1}))
+    check("kill pid 1 refused by agent policy", r["status"] in (400, 403), r)
+    r = fr.call("POST", "/processes/kill", {"X-Pulse-Token": TOK, "Content-Type": "application/json"}, json.dumps({"pid": victim.pid}))
+    check("kill via relay -> 200", r["status"] == 200, r)
+    check("kill is AUDITed in agent.log", "AUDIT" in log_of(tmp) and str(victim.pid) in log_of(tmp))
+    r = fr.call("GET", "/nope", {"X-Pulse-Token": TOK})
+    check("unknown path -> agent's 404", r["status"] == 404, r)
+    fr.drop()
+    check("reconnects after relay drop", fr.wait_conns(2))
+    r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
+    check("works after reconnect", r["status"] == 200, r)
+    lg = log_of(tmp)
+    check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
+finally:
+    victim.kill(); testkit.stop_agent(tmp, proc)
+print(f"PASS {PASS} checks")

@@ -26,8 +26,12 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import signal
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -36,7 +40,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import deque
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -69,6 +73,8 @@ DEFAULT_CONFIG = {
     "historyRetentionHours": 48,   # clamped 1..168 by NUMERIC_CONFIG
     "checkUpdates": True,
     "autoUpdate": True,            # check once on startup and auto-apply newer releases
+    "relayEnabled": False,         # outbound WSS to the relay; off = zero relay traffic
+    "relayUrl": "https://relay.coregauge.app",
 }
 
 # Numeric config fields: (min, max, cast). Sanitized ONCE at load so no
@@ -85,7 +91,8 @@ NUMERIC_CONFIG = {
     "idleUpdateSeconds": (5.0, 86400.0, float),
     "historyRetentionHours": (1, 168, int),
 }
-BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates", "autoUpdate")
+BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates",
+               "autoUpdate", "relayEnabled")
 
 
 def _sanitize_config(file_cfg: dict) -> dict:
@@ -126,6 +133,13 @@ def _sanitize_config(file_cfg: dict) -> dict:
     if "token" in out and not isinstance(out["token"], str):
         log("config: token is not a string; regenerating")
         out["token"] = ""
+    if "relayUrl" in out:
+        ru = out["relayUrl"]
+        if not isinstance(ru, str) or urlparse(ru.strip()).scheme not in ("http", "https"):
+            log(f"config: relayUrl={ru!r} invalid; using default")
+            out["relayUrl"] = DEFAULT_CONFIG["relayUrl"]
+        else:
+            out["relayUrl"] = ru.strip().rstrip("/")
     if "bindHost" in out:
         bh = out["bindHost"]
         if not isinstance(bh, str) or not bh.strip():
@@ -3292,6 +3306,274 @@ def _startup_update_check(current: str = APP_VERSION,
         log(f"INFO: CoreGauge Linux v{info['version']} available ({info['url']})")
 
 
+# ---- Relay transport (CONTRACT: Obsidian Vault Shared/CoreGauge-Relay-Contract.md) ----
+# Outbound WSS to the relay; each relay frame {id,method,path,headers,body} is
+# replayed against THIS agent's own HTTP server over loopback, so X-Pulse-Token
+# auth, denylist, enableKill/enablePower run unchanged (no second code path).
+# Minimal hand-rolled RFC6455 client (stdlib only: agent has no pip deps).
+RELAY_SECRET_PATH = os.path.join(HERE, "relay_secret.json")  # 0600, git-ignored
+_RELAY_HDRS = ("X-Pulse-Token", "Content-Type", "Accept")
+_WS_MAX = 2 * 1024 * 1024
+
+
+def _ws_recvn(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("relay closed the connection")
+        buf += chunk
+    return buf
+
+
+def _ws_send(sock, opcode, payload=b"", mask=True):
+    n = len(payload)
+    head = bytes([0x80 | opcode])
+    mbit = 0x80 if mask else 0
+    head += (bytes([mbit | n]) if n < 126 else bytes([mbit | 126]) + struct.pack(">H", n)
+             if n < 65536 else bytes([mbit | 127]) + struct.pack(">Q", n))
+    if mask:
+        key = os.urandom(4)
+        payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+        head += key
+    sock.sendall(head + payload)
+
+
+def _ws_recv(sock, idle):
+    """-> (opcode, payload), or (None, None) when idle seconds pass with no frame.
+    shortcut: fragmented messages are rejected (the relay writes whole frames);
+    upgrade if a relay ever fragments."""
+    sock.settimeout(idle)
+    try:
+        b0 = sock.recv(1)
+    except (TimeoutError, socket.timeout):
+        return None, None
+    if not b0:
+        raise ConnectionError("relay closed the connection")
+    sock.settimeout(10)
+    b1 = _ws_recvn(sock, 1)[0]
+    ln = b1 & 0x7F
+    if ln == 126:
+        ln = struct.unpack(">H", _ws_recvn(sock, 2))[0]
+    elif ln == 127:
+        ln = struct.unpack(">Q", _ws_recvn(sock, 8))[0]
+    key = _ws_recvn(sock, 4) if b1 & 0x80 else None
+    if ln > _WS_MAX:
+        raise ValueError("relay frame too large")
+    if not b0[0] & 0x80:
+        raise ValueError("fragmented relay frame unsupported")
+    data = _ws_recvn(sock, ln)
+    if key:
+        data = bytes(b ^ key[i % 4] for i, b in enumerate(data))
+    return b0[0] & 0x0F, data
+
+
+def _relay_secret():
+    try:
+        with open(RELAY_SECRET_PATH, "r", encoding="utf-8") as f:
+            v = json.load(f).get("agentSecret")
+        return v if isinstance(v, str) and v else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _relay_http(base, method, path, headers, body=None):
+    """-> (status, parsed JSON dict). Never raises on HTTP status; raises OSError on network."""
+    req = urllib.request.Request(
+        base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    try:
+        return code, json.loads(raw or b"{}")
+    except ValueError:
+        return code, {}
+
+
+def _relay_register(base, agent_id):
+    """Register once; returns (secret|None, status). The secret is stored 0600, never logged."""
+    code, j = _relay_http(base, "POST", "/agent/register",
+                          {}, {"agentId": agent_id, "name": socket.gethostname()})
+    if code == 201 and j.get("agentSecret"):
+        fd = os.open(RELAY_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"agentSecret": j["agentSecret"]}, f)
+        return j["agentSecret"], code
+    return None, code
+
+
+class RelayClient(threading.Thread):
+    """Reconnecting relay connector. One log line per state change."""
+    BACKOFF_CAP = 60.0
+
+    def __init__(self, config, agent_id):
+        super().__init__(daemon=True, name="pulse-relay")
+        self.base = config["relayUrl"]
+        self.agent_id = agent_id
+        host = config.get("bindHost", "0.0.0.0")
+        self.local = ("127.0.0.1", int(config["port"])) if host in ("0.0.0.0", "::", "") \
+            else (host, int(config["port"]))
+        self._stop_ev = threading.Event()
+        self._sock = None
+        self._wlock = threading.Lock()
+
+    def stop(self):
+        self._stop_ev.set()
+        s = self._sock
+        if s:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _handshake(self, secret):
+        u = urlparse(self.base)
+        tls = u.scheme == "https"
+        if not tls and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("refusing plain http relayUrl for a non-loopback host")
+        raw = socket.create_connection((u.hostname, u.port or (443 if tls else 80)), timeout=10)
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if tls else raw
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((
+            f"GET {u.path.rstrip('/')}/agent/connect HTTP/1.1\r\nHost: {u.netloc}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\nX-Agent-Id: {self.agent_id}\r\n"
+            f"Authorization: Bearer {secret}\r\n\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 8192:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            resp += chunk
+        status = resp.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status:
+            sock.close()
+            raise PermissionError(status or "no response") if " 401 " in status \
+                else ConnectionError(f"upgrade refused: {status or 'no response'}")
+        return sock
+
+    def _handle(self, sock, raw):
+        """Replay one relay frame through the local HTTP handler; reply {id,status,body}."""
+        try:
+            fr = json.loads(raw)
+            rid, method, path = fr["id"], fr["method"], fr["path"]
+            if method not in ("GET", "POST") or not isinstance(path, str) or not path.startswith("/"):
+                raise ValueError("bad frame")
+            hdrs = {k: v for k, v in (fr.get("headers") or {}).items()
+                    if k in _RELAY_HDRS and isinstance(v, str)}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        import http.client
+        try:
+            c = http.client.HTTPConnection(*self.local, timeout=5)
+            c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
+                      headers={**hdrs, "Connection": "close"})
+            r = c.getresponse()
+            status, body = r.status, r.read().decode("utf-8", "replace")
+            c.close()
+        except (OSError, http.client.HTTPException):
+            status, body = 504, json.dumps({"error": "agent_timeout"})
+        try:
+            with self._wlock:
+                _ws_send(sock, 1, json.dumps({"id": rid, "status": status, "body": body}).encode())
+        except OSError:
+            pass  # connection dropped; relay answers its own 504/503
+
+    def _session(self, secret):
+        sock = self._handshake(secret)
+        self._sock = sock
+        log("relay: connected")
+        try:
+            idle = 0
+            while not self._stop_ev.is_set():
+                op, data = _ws_recv(sock, 30)
+                if op is None:  # 30 s quiet: ping; relay pings us too, so 2 misses = dead
+                    idle += 1
+                    if idle >= 2:
+                        raise ConnectionError("ping timeout")
+                    with self._wlock:
+                        _ws_send(sock, 9)
+                    continue
+                idle = 0
+                if op == 9:
+                    with self._wlock:
+                        _ws_send(sock, 10, data)
+                elif op == 8:
+                    raise ConnectionError("relay sent close")
+                elif op == 1:
+                    threading.Thread(target=self._handle, args=(sock, data), daemon=True).start()
+        finally:
+            self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def run(self):
+        delay, last = 1.0, None
+        while not self._stop_ev.is_set():
+            state = None
+            try:
+                secret = _relay_secret()
+                if secret is None:
+                    secret, code = _relay_register(self.base, self.agent_id)
+                    if secret is None and code == 409:
+                        log("relay: agentId already registered on the relay but no local "
+                            "secret — ask the relay operator to reset it; relay disabled, LAN unaffected")
+                        return
+                    if secret is None:
+                        raise ConnectionError(f"register failed (HTTP {code})")
+                    log("relay: registered (secret stored in relay_secret.json)")
+                t0 = time.monotonic()
+                self._session(secret)
+                last = None  # a connect happened: the next failure is a new state
+                state = "relay: disconnected"
+                if time.monotonic() - t0 > 30:
+                    delay = 1.0
+            except PermissionError:
+                state = "relay: credentials rejected (401) — check relay_secret.json"
+            except (OSError, ValueError, ConnectionError) as e:
+                state = f"relay: disconnected ({type(e).__name__}: {e})"
+            if self._stop_ev.is_set():
+                break
+            if state != last:  # no spam: repeated identical failures log once
+                log(f"{state}; reconnecting with backoff")
+                last = state
+            self._stop_ev.wait(delay + delay * 0.2 * (secrets.randbelow(100) / 100))
+            delay = min(delay * 2, self.BACKOFF_CAP)
+
+
+def relay_pair(config):
+    """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
+    Printed to the terminal only — never written to agent.log."""
+    secret = _relay_secret()
+    if secret is None:
+        print("No relay secret yet: run the agent once with relayEnabled=true.")
+        return 1
+    aid = _load_agent_id()
+    code, j = _relay_http(config["relayUrl"], "POST", "/agent/device-tokens",
+                          {"X-Agent-Id": aid, "Authorization": f"Bearer {secret}"},
+                          {"label": "iPhone"})
+    if code != 201:
+        print(f"relay refused the pairing token (HTTP {code}): {j.get('error', '')}")
+        return 1
+    pin = f"{secrets.randbelow(10000):04d}"
+    q = lambda v: quote(str(v), safe="")  # noqa: E731
+    url = (f"coregauge://pair?relay={q(config['relayUrl'])}&agentId={q(aid)}"
+           f"&deviceToken={q(j['deviceToken'])}&token={q(config['token'])}"
+           f"&name={q(socket.gethostname())}&code={pin}")
+    qr = shutil.which("qrencode")
+    if qr:
+        subprocess.run([qr, "-t", "ANSIUTF8", url], check=False)
+    print(f"\n  Match this 4-digit code on your iPhone:   {pin}\n"
+          f"\n  Pairing link (a secret — do not share or paste into logs):\n  {url}\n"
+          + ("" if qr else "\n  (install `qrencode` to print a QR code here)\n"))
+    return 0
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="CoreGauge Linux Agent")
@@ -3299,6 +3581,8 @@ def main(argv=None):
                     help="check GitHub Releases for a newer version and exit")
     ap.add_argument("--self-update", action="store_true",
                     help="check GitHub Releases and apply a newer version in-place")
+    ap.add_argument("--relay-pair", action="store_true",
+                    help="print a relay pairing code + link/QR for the phone and exit")
     args = ap.parse_args(argv)
     if args.check_update:
         status, payload = _fetch_release_update()
@@ -3322,6 +3606,8 @@ def main(argv=None):
         return 1
 
     config = load_config()
+    if args.relay_pair:
+        return relay_pair(config)
     bind_host = config.get("bindHost", "0.0.0.0")
     server = CoreGaugeServer((bind_host, int(config["port"])), Handler)
     server.config = config
@@ -3403,10 +3689,19 @@ def main(argv=None):
             f"agent, allow the port:  {fw_hint}")
     log(f"phone: CoreGauge app → settings → host {display_ip}, port "
         f"{config['port']}, token from {CONFIG_PATH}")
+    relay = None
+    if config.get("relayEnabled"):
+        log(f"relay: enabled -> {config['relayUrl']}  agentId={agent_id}  "
+            f"agent secret: {'present' if _relay_secret() else 'absent (will register on first connect)'}")
+        log("relay: to pair a phone run:  python3 agent.py --relay-pair")
+        relay = RelayClient(config, agent_id)
+        relay.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log("shutting down")
+        if relay:
+            relay.stop()
         recorder.stop()
         server.shutdown()
 
