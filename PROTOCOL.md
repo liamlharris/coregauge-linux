@@ -59,7 +59,8 @@ network client.
 {"ok": true, "version": 1, "pcName": "DESKTOP-XXXX",
  "agentId": "3f2b9c7e-... (uuid4)", "features": ["history"],
  "history": {"schema": 1, "intervalSeconds": 15, "retentionSeconds": 172800,
-             "stale": false}}
+             "stale": false},
+ "relay": {"connected": true}}
 ```
 - `agentId`: stable per-install UUID — generated on first run, saved in
   `agent_id.json` next to config.json, never changes. The app keys its
@@ -71,6 +72,9 @@ network client.
 - `history.stale`: true when the newest recorded tick is older than
   3 × interval — a wedged or suspended recorder must not look healthy.
   Additive; older clients ignore it.
+- `relay` appears ONLY while relay is enabled (`relayEnabled: true`):
+  `connected` mirrors the live relay session (WSS up = true). Additive;
+  older clients ignore it. Absence means relay is off.
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):

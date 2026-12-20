@@ -2,7 +2,7 @@
 agent over WSS-less loopback. Asserts: register+connect, frames replay through the
 real handler (auth 401, kill 403 when disabled / 200 + AUDIT when enabled), reconnect
 after the relay drops, no secret in agent.log, and ZERO relay traffic when relayEnabled=false."""
-import base64, hashlib, json, os, socket, subprocess, sys, threading, time
+import base64, hashlib, json, os, socket, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import agent as A
 import testkit
@@ -78,6 +78,8 @@ tmp, proc = testkit.start_agent(os.path.join(HERE, "agent.py"), PORT, TOK, prefi
 time.sleep(3)
 check("relayEnabled=false: no connect, no register", fr.conns == 0 and fr.registers == 0)
 check("relayEnabled=false: no relay secret file", not os.path.exists(os.path.join(tmp, "relay_secret.json")))
+h0 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
+check("relayEnabled=false: no relay key in /health", "relay" not in h0, sorted(h0))
 testkit.stop_agent(tmp, proc)
 # --- enabled ---------------------------------------------------------------
 tmp, proc = testkit.start_agent(os.path.join(HERE, "agent.py"), PORT, TOK, prefix="pulse_relay_on_",
@@ -88,6 +90,8 @@ try:
     aid = json.load(open(os.path.join(tmp, "agent_id.json")))["agentId"]
     check("connect sends X-Agent-Id (agent_id.json) + bearer", fr.auth == ("Bearer " + "s" * 64, aid), fr.auth)
     check("secret file is 0600", oct(os.stat(os.path.join(tmp, "relay_secret.json")).st_mode & 0o777) == "0o600")
+    h1 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
+    check("relay enabled: /health advertises relay.connected=true", h1.get("relay", {}).get("connected") is True, h1)
     r = fr.call("GET", "/snapshot?limit=5", {"X-Pulse-Token": TOK})
     check("snapshot via relay -> 200 real snapshot", r["status"] == 200 and "cpu" in json.loads(r["body"]), r)
     r = fr.call("GET", "/snapshot", {"X-Pulse-Token": "wrong"})

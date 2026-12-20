@@ -369,6 +369,7 @@ class CoreGaugeUI:
         self._toast_src = None
         self._dlg = None
         self._conn_pills = []
+        self._relay_state = None
         self._stale_banners = []
         self._proc_key = None
         self._css_provider = None
@@ -485,6 +486,16 @@ class CoreGaugeUI:
         header.set_margin_bottom(4)
         self.conn_pill = self._make_conn_pill()
         header.pack_start(self.conn_pill[0], False, False, 0)
+        # Relay-state pill — driven by _set_relay_pill, not the conn loop.
+        self.relay_pill = self._make_conn_pill(register=False)
+        self.relay_pill[0].set_no_show_all(True)
+        self.relay_pill[0].hide()
+        header.pack_start(self.relay_pill[0], False, False, 0)
+        self.plan_badge = Gtk.Label(label="Free · testing")
+        self.plan_badge.get_style_context().add_class("sys-badge")
+        # shortcut: static tier label — replace with an entitlement check
+        # when StoreKit/Stripe sync lands (relay is the premium feature).
+        header.pack_start(self.plan_badge, False, False, 0)
         self.pc_label = Gtk.Label(label="CoreGauge")
         self.pc_label.get_style_context().add_class("card-title")
         self.pc_label.set_ellipsize(Pango.EllipsizeMode.END)
@@ -576,7 +587,7 @@ class CoreGaugeUI:
 
     # ------------------------------------------------------- small parts ----
 
-    def _make_conn_pill(self):
+    def _make_conn_pill(self, register=True):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         box.get_style_context().add_class("conn-pill")
         dot = Gtk.Box()
@@ -587,7 +598,8 @@ class CoreGaugeUI:
         box.pack_start(dot, False, False, 0)
         box.pack_start(lbl, False, False, 0)
         pill = (box, dot, lbl)
-        self._conn_pills.append(pill)
+        if register:
+            self._conn_pills.append(pill)
         return pill
 
     def _set_conn(self, state):
@@ -600,6 +612,22 @@ class CoreGaugeUI:
                 NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
             lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
             lbl.set_text(text)
+
+    def _set_relay_pill(self, relay):
+        """relay: None = off/unknown (pill hidden) or {"connected": bool}."""
+        box, dot, lbl = self.relay_pill
+        if not relay:
+            box.hide()
+            return
+        tok_key, text = (("success", "Relay on") if relay.get("connected")
+                         else ("warning", "Relay \u2026"))
+        box.override_background_color(
+            NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 0.13))
+        dot.override_background_color(
+            NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
+        lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
+        lbl.set_text(text)
+        box.show()
 
     def _make_temp_pill(self):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -1877,7 +1905,15 @@ class CoreGaugeUI:
                 "token": str(self.cfg.get("token", ""))}
 
     def _poll_fetch(self, host, port, token):
-        return core.AgentClient(host, port, token).snapshot()
+        client = core.AgentClient(host, port, token)
+        snap = client.snapshot()
+        try:
+            # /health is the lightest route and the only carrier for the
+            # additive relay key (the snapshot shape is schema-pinned).
+            self._relay_state = client.health().get("relay")
+        except Exception:
+            pass  # keep the last known relay state; snapshot is what matters
+        return snap
 
     def _refresh_visibility(self):
         has_host = bool(str(self.cfg.get("host", "")).strip())
@@ -1910,6 +1946,7 @@ class CoreGaugeUI:
         if self.state != "connected":
             self.state = "connected"
         self._set_conn("connected")
+        self._set_relay_pill(self._relay_state)
         self._set_stale(False)
         ctx = self.dash_content.get_style_context()
         if ctx.has_class("dimmed"):
