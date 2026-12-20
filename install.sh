@@ -5,6 +5,7 @@
 #   ./install.sh --allow-firewall open the agent port in ufw/firewalld without prompting
 #   ./install.sh --install-qr     install qrencode for QR pairing without prompting
 #   ./install.sh --uninstall      stop + remove the service (keeps config.json)
+#   ./install.sh --no-service     copy files + launcher only; never touch systemd
 #
 # What it does:
 #   1. copies agent.py + supervise_agent.py to ~/.local/share/pulse-agent
@@ -16,6 +17,9 @@
 #      at boot without you logging in
 #   4. detects ufw/firewalld and offers to open the port for LAN access
 #   5. optionally installs qrencode for QR code pairing in the GUI
+#   6. copies gui/ to $DEST/gui and adds a CoreGauge app-menu launcher
+#      (~/.local/share/applications/coregauge.desktop; an existing one is
+#      only replaced after you confirm)
 #
 # Requirements: python3 >= 3.9 (stdlib only — no pip packages), systemd
 # user session. No root needed anywhere (sudo only for optional firewall/QR steps).
@@ -24,13 +28,15 @@ set -euo pipefail
 ALLOW_FIREWALL=0
 INSTALL_QR=0
 UNINSTALL=0
+NO_SERVICE=0
 for arg in "$@"; do
     case "$arg" in
         --allow-firewall) ALLOW_FIREWALL=1 ;;
         --install-qr) INSTALL_QR=1 ;;
         --uninstall) UNINSTALL=1 ;;
+        --no-service) NO_SERVICE=1 ;;
         -h|--help)
-            sed -n '2,20p' "${BASH_SOURCE[0]}"
+            sed -n '2,24p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -123,6 +129,41 @@ else
     say "Keeping existing config.json (token preserved)"
 fi
 chmod 0600 "$DEST/config.json"
+
+# ---------- GUI + app-menu launcher ----------
+mkdir -p "$DEST/gui"
+install -m 0644 "$SRC"/gui/*.py "$SRC/gui/icon.png" "$DEST/gui/"
+APPS_DIR="$HOME/.local/share/applications"
+DESKTOP_FILE="$APPS_DIR/coregauge.desktop"
+DESKTOP_BODY="[Desktop Entry]
+Type=Application
+Name=CoreGauge
+Comment=Monitor your CoreGauge PC
+Exec=\"$PY\" \"$DEST/gui/pulse_gui.py\"
+Icon=$DEST/gui/icon.png
+Terminal=false
+Categories=System;Monitor;"
+write_desktop=1
+if [ -f "$DESKTOP_FILE" ] && [ "$(cat "$DESKTOP_FILE")" != "$DESKTOP_BODY" ]; then
+    # never clobber silently: a dev checkout's launcher may point elsewhere
+    write_desktop=0
+    if [ -t 0 ]; then
+        read -r -p "Replace existing $DESKTOP_FILE? [y/N]: " desk_choice || desk_choice="n"
+        case "$desk_choice" in y|Y|yes|YES) write_desktop=1 ;; esac
+    fi
+    [ "$write_desktop" -eq 1 ] || say "Kept existing launcher $DESKTOP_FILE"
+fi
+if [ "$write_desktop" -eq 1 ]; then
+    mkdir -p "$APPS_DIR"
+    printf '%s\n' "$DESKTOP_BODY" > "$DESKTOP_FILE"
+    say "Added app-menu launcher $DESKTOP_FILE"
+fi
+
+if [ "$NO_SERVICE" -eq 1 ]; then
+    say "Files installed in $DEST (--no-service: systemd untouched)"
+    say "GUI: \"$PY\" \"$DEST/gui/pulse_gui.py\""
+    exit 0
+fi
 
 say "Registering systemd user service"
 mkdir -p "$UNIT_DIR"
