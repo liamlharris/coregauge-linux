@@ -95,6 +95,7 @@ unit)
   run update_check 120 python3 test_update_check.py
   run test_self_update 120 python3 test_self_update.py
   run tray_sni 120 python3 test_tray_sni.py
+  run tray_visibility 60 python3 test_tray_visibility.py
   ;;
 isolated)
   run wire_shapes 300 python3 test_wire_shapes.py

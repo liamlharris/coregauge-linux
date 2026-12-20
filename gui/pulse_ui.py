@@ -2155,7 +2155,7 @@ class CoreGaugeUI:
             self.win.hide()
             self.poller.pause()
         else:
-            self.win.show_all()
+            self.win.show()  # not show_all(): that re-reveals hidden toast/notes (A-5)
             self._refresh_visibility()
             self.win.present()
             self.poller.resume()
