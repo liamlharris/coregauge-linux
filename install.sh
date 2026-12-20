@@ -48,6 +48,15 @@ UNIT_NAME="pulse-agent.service"
 say()  { printf '\033[1;36m==\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
 
+# Shared explanation (new users): what the agent exposes and who can reach it.
+net_explain() {
+    warn "The agent serves HTTP on 0.0.0.0:${PORT}: stats + process list, and"
+    warn "kill/power actions when enabled in config. Every request needs the"
+    warn "per-machine token from config.json (only GET /health is open)."
+    warn "Pairing via Tailscale/VPN needs NO firewall rule — it bypasses this"
+    warn "firewall; open a port rule only for plain LAN/Wi-Fi access."
+}
+
 # ---------- python ----------
 PY="$(command -v python3 || true)"
 if [ -z "$PY" ]; then
@@ -173,13 +182,15 @@ fi
 if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
     if [ "$ALLOW_FIREWALL" -eq 1 ]; then
         say "Opening port ${PORT}/tcp in ${FW_NAME} (--allow-firewall)"
+        net_explain
         if [ "$FW_NAME" = "ufw" ]; then
             sudo ufw allow "${PORT}/tcp"
         else
             sudo firewall-cmd --permanent --add-port="${PORT}/tcp" && sudo firewall-cmd --reload
         fi
     elif [ -t 0 ]; then
-        warn "Firewall detected (${FW_NAME}) — your phone needs port ${PORT}/tcp open to reach CoreGauge."
+        warn "Firewall detected (${FW_NAME}) — decide who may reach the agent:"
+        net_explain
         echo "  [1] Allow on local network only (192.168.0.0/16, recommended)"
         echo "  [2] Allow on all interfaces (${PORT}/tcp)"
         echo "  [3] Skip (configure manually later)"
@@ -208,7 +219,9 @@ if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
                 ;;
         esac
     else
-        warn "firewall detected (${FW_NAME}) — your phone needs this to reach the agent:"
+        warn "firewall detected (${FW_NAME})."
+        net_explain
+        warn "To allow later, run:"
         warn "  ${FW_CMD_LAN}   (LAN only, recommended)"
         warn "  ${FW_CMD_ALL}   (all interfaces)"
         warn "  (or re-run: ./install.sh --allow-firewall)"
@@ -280,6 +293,8 @@ EOF
     echo    "  test:     open http://${LAN_IP:-127.0.0.1}:${PORT}/health in a browser —"
     echo    "            should show {\"ok\": true, ...}  (works from this PC AND your phone)"
     echo    "  logs:     $DEST/agent.log  (audit trail)  |  $DEST/supervisor.log"
+    echo    "  security: token (X-Pulse-Token) required on every route except /health;"
+    echo    "            kill/power actions are config-gated + PID-denylisted."
     echo    "  service:  systemctl --user status $UNIT_NAME   |  stop: systemctl --user stop $UNIT_NAME"
 else
     warn "service did not come up — check:  systemctl --user status $UNIT_NAME"
