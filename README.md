@@ -147,7 +147,7 @@ First run prints the LAN URL and writes the token into `config.json`
 | `liveWindowSeconds` | 10.0 | client-active window → 1 Hz mode |
 | `idleUpdateSeconds` | 60.0 | quiet-mode refresh ceiling |
 | `gpuProcIntervalSeconds` | 2.0 | per-process GPU stats (nvidia-smi compute-apps + pmon) refresh; raise to 5–10 on laptops — these two subprocesses are the dominant recurring wall cost on GPU boxes (~150–300 ms/cycle measured) |
-| `relayEnabled` | false | outbound WSS to the CoreGauge relay (remote access); off = zero relay traffic |
+| `relayEnabled` | true | outbound WSS to the CoreGauge relay (remote access); on by default |
 | `relayUrl` | `"https://relay.coregauge.app"` | relay base URL (plain `http://` only for loopback testing) |
 
 `PULSE_GPU_PROC=0` in the environment disables the per-process GPU
@@ -155,7 +155,7 @@ subprocesses entirely (lean mode; the fields stay null, which PROTOCOL.md
 allows). The GPU object itself (one cheap `nvidia-smi --query-gpu` every
 2 s) keeps working.
 
-Relay (optional, off by default): set `"relayEnabled": true` and restart. On
+Relay (on by default): set `"relayEnabled": false` and restart to disable. On
 first connect the agent registers its `agent_id.json` id with the relay and
 stores the returned secret in `relay_secret.json` (chmod 600, git-ignored,
 never logged). Pair a phone with `python3 agent.py --relay-pair` (prints a
@@ -168,6 +168,8 @@ token): the agent falls back to in-memory defaults and logs it.
 ## Security model
 
 - Token auth on every route except `/health` (constant-time compare).
+- Full auth story (LAN token, relay registration, device tokens,
+  server-side entitlement): [AUTHENTICATION.md](AUTHENTICATION.md).
 - Kill guards: never pid ≤ 4, never the agent itself, never its
   supervision chain (parent pid + any cmdline naming `supervise_agent.py`),
   never kernel threads, never a 57-name system denylist (systemd family,

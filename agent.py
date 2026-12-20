@@ -3558,7 +3558,8 @@ class RelayClient(threading.Thread):
 
 def relay_pair(config):
     """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
-    Printed to the terminal only — never written to agent.log."""
+    Printed to the terminal only — never written to agent.log. Link params are
+    documented in AUTHENTICATION.md."""
     secret = _relay_secret()
     if secret is None:
         print("No relay secret yet: run the agent once with relayEnabled=true.")
@@ -3572,6 +3573,7 @@ def relay_pair(config):
         return 1
     pin = f"{secrets.randbelow(10000):04d}"
     q = lambda v: quote(str(v), safe="")  # noqa: E731
+    # host/port let the phone prefill direct-LAN pairing — the QR alone suffices
     url = (f"coregauge://pair?relay={q(config['relayUrl'])}&agentId={q(aid)}"
            f"&deviceToken={q(j['deviceToken'])}&token={q(config['token'])}"
            f"&name={q(socket.gethostname())}&code={pin}"

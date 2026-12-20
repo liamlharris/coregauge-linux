@@ -348,7 +348,7 @@ Body: `{"action": "shutdown" | "restart" | "cancel"}`
 
 ## Relay transport
 
-Optional (`relayEnabled`, default off). Transport only — the v1 wire schema is
+Optional (`relayEnabled`, default on). Transport only — the v1 wire schema is
 unchanged. The agent dials out to `wss://<relayUrl>/agent/connect` (headers
 `X-Agent-Id` = the `agent_id.json` id, `Authorization: Bearer <agent secret>`).
 The relay sends JSON text frames `{id, method, path, headers, body}`; the agent
