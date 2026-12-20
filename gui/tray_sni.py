@@ -168,8 +168,10 @@ def _register(bus, path, iface, mcall, getprop):
 class SNITray:
     """A StatusNotifierItem + DBusMenu tray icon on the session bus.
 
-    `icon_path` is served as IconPixmap (16/22/32/48 ARGB32); a missing
-    file degrades to the IconName fallback. `on_activate` fires on
+    `icon_path` is served as IconPixmap (16/22/32/48 ARGB32). IconName is
+    left empty so hosts render that pixmap — KDE prefers an icon *name*
+    over a pixmap, so a generic fallback name would win and hide the logo.
+    `on_activate` fires on
     left-click and on the Show/Hide item, `on_quit` on Quit. `menu_items`
     optionally overrides the default [(label, callback), ...] menu
     (label None = separator).
@@ -312,7 +314,10 @@ class SNITray:
             "Id": GLib.Variant("s", self._app_id),
             "Title": GLib.Variant("s", self._title),
             "Status": GLib.Variant("s", "Active"),
-            "IconName": GLib.Variant("s", "utilities-system-monitor"),
+            # Empty on purpose: KDE's tray (and the SNI spec) prefer IconName
+            # over IconPixmap, so a generic theme name would override our
+            # colorful logo. Empty -> hosts render the IconPixmap instead.
+            "IconName": GLib.Variant("s", ""),
             "IconThemePath": GLib.Variant("as", theme_path),
             "IconPixmap": GLib.Variant("a(iiay)", self._pixmap),
             "ToolTip": GLib.Variant("(sa(iiay)ss)", self._tooltip),
