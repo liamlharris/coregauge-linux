@@ -96,6 +96,7 @@ unit)
   run test_self_update 120 python3 test_self_update.py
   run tray_sni 120 python3 test_tray_sni.py
   run tray_visibility 60 python3 test_tray_visibility.py
+  run agent_async 60 python3 test_agent_async.py
   ;;
 isolated)
   run wire_shapes 300 python3 test_wire_shapes.py

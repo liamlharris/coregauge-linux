@@ -1463,12 +1463,13 @@ class CoreGaugeUI:
 
         self._set.update(host=host, port=port, token=tok)
 
-    def _make_qr_widget(self, data, size=128):
-        """Render QR code via qrencode CLI or qrcode module if installed."""
+    @staticmethod
+    def _qr_png(data):
+        """QR PNG bytes via qrencode CLI or qrcode module, else None. Blocking:
+        call from a worker thread."""
         import io
         import shutil
         import subprocess
-        from gi.repository import GdkPixbuf
         png_bytes = None
         if shutil.which("qrencode"):
             try:
@@ -1487,6 +1488,13 @@ class CoreGaugeUI:
                 png_bytes = buf.getvalue()
             except Exception:
                 return None
+        return png_bytes
+
+    def _make_qr_widget(self, png_bytes, size=128):
+        """Gtk.Image from _qr_png() bytes (main thread), or None."""
+        from gi.repository import GdkPixbuf
+        if png_bytes is None:
+            return None
         try:
             loader = GdkPixbuf.PixbufLoader.new_with_type("png")
             loader.write(png_bytes)
@@ -1548,29 +1556,11 @@ class CoreGaugeUI:
                                       socket.gethostname())
                 p_code = core.pair_code(host_for_url, ag.get("port"), full_tok)
                 pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-                qr_widget = self._make_qr_widget(p_uri, 128)
-                if qr_widget is not None:
-                    pair_row.pack_start(qr_widget, False, False, 0)
-                else:
-                    import shutil
-                    if shutil.which("pacman"):
-                        qr_cmd = "sudo pacman -S qrencode"
-                    elif shutil.which("apt-get") or shutil.which("apt"):
-                        qr_cmd = "sudo apt install qrencode"
-                    elif shutil.which("dnf"):
-                        qr_cmd = "sudo dnf install qrencode"
-                    elif shutil.which("zypper"):
-                        qr_cmd = "sudo zypper install qrencode"
-                    elif shutil.which("apk"):
-                        qr_cmd = "sudo apk add libqrencode-tools"
-                    else:
-                        qr_cmd = "install qrencode"
-                    qr_hint = self._label(
-                        f"QR unavailable\n({qr_cmd})", "caption")
-                    qr_hint.set_justify(Gtk.Justification.CENTER)
-                    qr_hint.set_valign(Gtk.Align.CENTER)
-                    qr_hint.set_size_request(128, 128)
-                    pair_row.pack_start(qr_hint, False, False, 0)
+                qr_slot = Gtk.Box()
+                qr_slot.set_size_request(128, 128)
+                pair_row.pack_start(qr_slot, False, False, 0)
+                threading.Thread(target=self._qr_worker, args=(qr_slot, p_uri),
+                                 daemon=True).start()
                 pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 pv.set_valign(Gtk.Align.CENTER)
                 pv.pack_start(self._label("MATCH CODE", "caption"), False, False, 0)
@@ -1614,19 +1604,11 @@ class CoreGaugeUI:
             phone_lbl.set_line_wrap(True)
             card.pack_start(phone_lbl, False, False, 0)
 
-            fw_name, fw_hint = core.firewall_status(ag.get("port"))
-            if fw_hint:
-                fw_text = (f"Firewall detected ({fw_name}) \u2014 if your "
-                           f"phone can't connect, allow the port:  {fw_hint}")
-                fw_col = self.theme.color(self.scheme, "warning")
-            else:
-                fw_text = ("No active host firewall detected \u2014 the agent "
-                           "should be reachable on your LAN.")
-                fw_col = self.theme.color(self.scheme, "secondaryText")
-            fw_lbl = self._label(fw_text, "caption")
+            fw_lbl = self._label("Checking firewall\u2026", "caption")
             fw_lbl.set_line_wrap(True)
-            _set_colored_text(fw_lbl, fw_text, fw_col)
             card.pack_start(fw_lbl, False, False, 0)
+            threading.Thread(target=self._fw_worker,
+                             args=(fw_lbl, ag.get("port")), daemon=True).start()
         else:
             hint = ("Run ./install.sh from the coregauge-linux repo, then "
                     "reopen Setup.")
@@ -1752,12 +1734,63 @@ class CoreGaugeUI:
                               "(Done) to apply.", False)
 
     def _agent_set(self, want):
+        threading.Thread(target=self._agent_set_worker, args=(want,),
+                         daemon=True).start()
+
+    def _agent_set_worker(self, want):
         ok, msg = core.set_agent_running(want)
         verb = "start" if want else "stop"
         if ok:
-            self._toast(f"Agent {verb}ed.")
+            GLib.idle_add(self._toast, f"Agent {verb}ed.")
         else:
-            self._toast(f"Could not {verb} the agent: {msg}", True)
+            GLib.idle_add(self._toast, f"Could not {verb} the agent: {msg}", True)
+
+    def _qr_worker(self, slot, uri):
+        GLib.idle_add(self._fill_qr, slot, self._qr_png(uri))
+
+    def _fill_qr(self, slot, png_bytes):
+        if slot.get_parent() is None:  # settings closed before QR was ready
+            return False
+        qr_widget = self._make_qr_widget(png_bytes, 128)
+        if qr_widget is None:
+            import shutil
+            if shutil.which("pacman"):
+                qr_cmd = "sudo pacman -S qrencode"
+            elif shutil.which("apt-get") or shutil.which("apt"):
+                qr_cmd = "sudo apt install qrencode"
+            elif shutil.which("dnf"):
+                qr_cmd = "sudo dnf install qrencode"
+            elif shutil.which("zypper"):
+                qr_cmd = "sudo zypper install qrencode"
+            elif shutil.which("apk"):
+                qr_cmd = "sudo apk add libqrencode-tools"
+            else:
+                qr_cmd = "install qrencode"
+            qr_hint = self._label(f"QR unavailable\n({qr_cmd})", "caption")
+            qr_hint.set_justify(Gtk.Justification.CENTER)
+            qr_hint.set_valign(Gtk.Align.CENTER)
+            slot.pack_start(qr_hint, True, True, 0)
+        else:
+            slot.pack_start(qr_widget, False, False, 0)
+        slot.show_all()
+        return False
+
+    def _fw_worker(self, fw_lbl, port):
+        GLib.idle_add(self._fill_fw, fw_lbl, *core.firewall_status(port))
+
+    def _fill_fw(self, fw_lbl, fw_name, fw_hint):
+        if fw_lbl.get_parent() is None:
+            return False
+        if fw_hint:
+            fw_text = (f"Firewall detected ({fw_name}) \u2014 if your "
+                       f"phone can't connect, allow the port:  {fw_hint}")
+            fw_col = self.theme.color(self.scheme, "warning")
+        else:
+            fw_text = ("No active host firewall detected \u2014 the agent "
+                       "should be reachable on your LAN.")
+            fw_col = self.theme.color(self.scheme, "secondaryText")
+        _set_colored_text(fw_lbl, fw_text, fw_col)
+        return False
 
     def _set_test_result(self, text, failed):
         col = self.theme.color(self.scheme, "danger" if failed else "success")
