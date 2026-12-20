@@ -156,8 +156,8 @@ def main():
         # instead of crash-looping a duplicate agent that can never bind.
         if port_serving(port):
             stand_by(port)
-            if _stop:
-                break
+        if _stop:  # signal may land during the port check/stand-by: never spawn after it
+            break
         started = time.time()
         # start_new_session: the agent gets its own process group/session so a
         # terminal hangup (SIGHUP) never reaches it directly; the supervisor

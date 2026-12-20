@@ -3648,7 +3648,7 @@ def relay_pair(config):
            f"&host={q(lan_ip())}&port={q(config['port'])}")
     qr = shutil.which("qrencode")
     if qr:
-        subprocess.run([qr, "-t", "ANSIUTF8", url], check=False)
+        subprocess.run([qr, "-t", "ANSIUTF8"], input=url.encode(), check=False)  # stdin: token never in argv/ps
     print(f"\n  Match this 4-digit code on your iPhone:   {pin}\n"
           f"\n  Pairing link (a secret — do not share or paste into logs):\n  {url}\n"
           + ("" if qr else "\n  (install `qrencode` to print a QR code here)\n"))

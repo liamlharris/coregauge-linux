@@ -147,10 +147,12 @@ def save_config(cfg):
     """Persist with 0600 — the file holds the agent token."""
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
     tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    # 0600 from creation: the token is never world-readable, even briefly
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
         fh.write("\n")
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o600)  # a stale .tmp keeps its old mode through O_CREAT
     os.replace(tmp, CONFIG_PATH)
 
 

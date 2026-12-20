@@ -99,7 +99,8 @@ install -m 0644 "$SRC/agent.py" "$SRC/supervise_agent.py" "$DEST/"
 
 if [ ! -f "$DEST/config.json" ]; then
     say "Creating config.json with a fresh token"
-    "$PY" - "$DEST/config.json" <<'EOF'
+    # config holds the token: create it 0600 (umask scoped to this subshell)
+    ( umask 077; "$PY" - "$DEST/config.json" ) <<'EOF'
 import json, sys, uuid
 cfg = {
     "port": 8770,
@@ -134,7 +135,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$DEST
-ExecStart=$PY $DEST/supervise_agent.py
+ExecStart="$PY" "$DEST/supervise_agent.py"
 Restart=always
 RestartSec=2
 

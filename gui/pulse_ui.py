@@ -1474,8 +1474,8 @@ class CoreGaugeUI:
         if shutil.which("qrencode"):
             try:
                 res = subprocess.run(
-                    ["qrencode", "-t", "PNG", "-m", "2", "-s", "4", "-o", "-", data],
-                    capture_output=True, timeout=3, check=True)
+                    ["qrencode", "-t", "PNG", "-m", "2", "-s", "4", "-o", "-"],
+                    input=data.encode(), capture_output=True, timeout=3, check=True)
                 png_bytes = res.stdout
             except Exception:
                 png_bytes = None
