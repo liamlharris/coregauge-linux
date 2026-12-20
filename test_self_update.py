@@ -141,7 +141,27 @@ try:
         check("syntax error rejected", status == "error" and "syntax" in err.lower())
         check("agent.py unchanged on syntax error", open(agent_path).read() == 'APP_VERSION = "1.0.0"\n')
 
-    # 5. Same version returns ("current", None)
+    # 5. Release without SHA256SUMS is refused (no tarball_url fallback) and nothing is written
+    _State.routes["/latest"] = ("application/json", json.dumps({
+        "tag_name": "v1.1.0", "draft": False, "prerelease": False,
+        "html_url": "https://github.com/liamlharris/coregauge-linux/releases/tag/v1.1.0",
+        "tarball_url": f"{base}/dl/v1.1.0.tar.gz",
+        "assets": [{"name": "coregauge-linux-v1.1.0.tar.gz",
+                    "browser_download_url": f"{base}/dl/v1.1.0.tar.gz"}],
+    }).encode("utf-8"))
+    _State.routes["/dl/v1.1.0.tar.gz"] = ("application/gzip", tar_bytes)
+    with tempfile.TemporaryDirectory() as tmp:
+        agent_path = os.path.join(tmp, "agent.py")
+        with open(agent_path, "w", encoding="utf-8") as f:
+            f.write('APP_VERSION = "1.0.0"\n')
+        status, err = agent.perform_self_update(
+            current="1.0.0", target_dir=tmp, api_url=f"{base}/latest", timeout=5.0)
+        check("release without SHA256SUMS refused, agent.py unchanged",
+              status == "error" and "SHA256SUMS" in err
+              and open(agent_path).read() == 'APP_VERSION = "1.0.0"\n'
+              and sorted(os.listdir(tmp)) == ["agent.py"])
+
+    # 6. Same version returns ("current", None)
     status, payload = agent.perform_self_update(
         current="1.1.0", target_dir=tempfile.gettempdir(), api_url=f"{base}/latest", timeout=5.0)
     check("same version is current", status == "current" and payload is None)

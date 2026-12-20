@@ -93,6 +93,7 @@ unit)
   run poweruser_fields 120 python3 test_poweruser_fields.py
   run smi_sweep 300 python3 test_smi_sweep.py
   run update_check 120 python3 test_update_check.py
+  run test_self_update 120 python3 test_self_update.py
   run tray_sni 120 python3 test_tray_sni.py
   ;;
 isolated)

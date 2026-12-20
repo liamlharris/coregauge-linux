@@ -3228,29 +3228,26 @@ def perform_self_update(current: str = APP_VERSION,
         elif name in ("SHA256SUMS", "SHA256SUMS.txt") and dl and not sums_url:
             sums_url = dl
     if not tar_url:
-        tar_url = data.get("tarball_url")
-        tar_name = f"{info['tag']}.tar.gz"
-    if not tar_url:
         return ("error", "release has no downloadable tarball")
+    # No unverified fallback: an unsigned/unsummed release is never auto-applied.
+    if not sums_url:
+        return ("error", "release has no SHA256SUMS; refusing to auto-apply")
 
     try:
         tar_bytes = _download_update_bytes(tar_url, timeout=timeout)
     except Exception as exc:
         return ("error", f"download failed: {exc}")
 
-    checksum_verified = False
-    if sums_url:
-        try:
-            sums_bytes = _download_update_bytes(sums_url, max_bytes=256 * 1024, timeout=timeout)
-            expected = _parse_sha256sums(sums_bytes.decode("utf-8", "replace"), tar_name or "")
-            if not expected:
-                return ("error", f"no SHA-256 entry for {tar_name} in SHA256SUMS")
-            actual = hashlib.sha256(tar_bytes).hexdigest()
-            if not hmac.compare_digest(actual, expected):
-                return ("error", "SHA-256 checksum mismatch")
-            checksum_verified = True
-        except Exception as exc:
-            return ("error", f"checksum verification failed: {exc}")
+    try:
+        sums_bytes = _download_update_bytes(sums_url, max_bytes=256 * 1024, timeout=timeout)
+        expected = _parse_sha256sums(sums_bytes.decode("utf-8", "replace"), tar_name or "")
+        if not expected:
+            return ("error", f"no SHA-256 entry for {tar_name} in SHA256SUMS")
+        actual = hashlib.sha256(tar_bytes).hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            return ("error", "SHA-256 checksum mismatch")
+    except Exception as exc:
+        return ("error", f"checksum verification failed: {exc}")
 
     with tempfile.TemporaryDirectory(prefix="coregauge-update-") as staging:
         try:
@@ -3290,7 +3287,7 @@ def perform_self_update(current: str = APP_VERSION,
 
     result = dict(info)
     result["files"] = updated_files
-    result["checksumVerified"] = checksum_verified
+    result["checksumVerified"] = True
     return ("updated", result)
 
 
