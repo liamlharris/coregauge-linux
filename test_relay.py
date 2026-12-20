@@ -19,6 +19,7 @@ class FakeRelay:
     def __init__(self):
         self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
         self.known = True; self.reject_all = False; self.proof = None  # R-5c modes
+        self.dt_calls = []
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
         self.cv = threading.Condition(); self.replies = {}
@@ -42,6 +43,14 @@ class FakeRelay:
                 self.proof = json.loads(rest[:n]).get("tokenProof")
                 body = json.dumps({"ok": True, "agentSecret": "s" * 64}).encode()
                 c.sendall(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+                c.close(); return
+            if "/agent/device-tokens" in line:  # R-6b: list / mint / revoke
+                meth, path = line.split()[:2]; self.dt_calls.append((meth, path, h.get("authorization")))
+                st, b = ((200, [{"id": 7, "label": "iPhone", "createdAt": 1766000000, "lastUsedAt": None, "revoked": False}])
+                         if meth == "GET" else (201, {"ok": True, "deviceToken": "d" * 43, "deviceTokenId": 7})
+                         if meth == "POST" else (200, {"ok": True}) if path.endswith("/7") else (404, {"error": "device token not found"}))
+                b = json.dumps(b).encode()
+                c.sendall(b"HTTP/1.1 %d X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (st, len(b), b))
                 c.close(); return
             self.auth = (h.get("authorization"), h.get("x-agent-id"))
             err = "invalid agent credentials" if self.reject_all else None if self.known else "unknown agent"
@@ -137,6 +146,25 @@ try:
     rc = A.RelayClient(cfg, "agent-r5c"); rc.start(); rc.join(15)
     check("always-401 -> thread exits after 5 with one log line", not rc.is_alive() and
           sum("credentials rejected 5x" in l for l in logs) == 1, logs)
+    # --- R-6b: --relay-devices / --relay-revoke / pair Ctrl-C revokes --------
+    import builtins, contextlib, io
+    stale_secret(); fr.dt_calls.clear()
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        rcs = (A.relay_devices(cfg), A.relay_revoke(cfg, 7), A.relay_revoke(cfg, 99))
+    check("--relay-devices lists, --relay-revoke 7 ok, 99 -> 1", rcs == (0, 0, 1) and "iPhone" in out.getvalue()
+          and "never" in out.getvalue() and "active" in out.getvalue(), (rcs, out.getvalue()))
+    check("device-token calls are agent-authed", [c[:2] for c in fr.dt_calls] == [("GET", "/agent/device-tokens"),
+          ("DELETE", "/agent/device-tokens/7"), ("DELETE", "/agent/device-tokens/99")]
+          and all(c[2] == "Bearer " + "s" * 64 for c in fr.dt_calls), fr.dt_calls)
+    def ctrl_c(_): raise KeyboardInterrupt
+    fr.dt_calls.clear(); real_input, builtins.input = builtins.input, ctrl_c
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out: rc = A.relay_pair(dict(cfg, token=TOK))
+    finally:
+        builtins.input = real_input
+    check("--relay-pair prints token id; Ctrl-C revokes it", rc == 0 and "Device token id: 7" in out.getvalue()
+          and [c[:2] for c in fr.dt_calls] == [("POST", "/agent/device-tokens"), ("DELETE", "/agent/device-tokens/7")],
+          (rc, fr.dt_calls))
 finally:
     fr.reject_all = False; shutil.rmtree(rtmp, ignore_errors=True)
 print(f"PASS {PASS} checks")

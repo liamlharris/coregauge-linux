@@ -3584,18 +3584,58 @@ class RelayClient(threading.Thread):
             delay = min(delay * 2, self.BACKOFF_CAP)
 
 
-def relay_pair(config):
-    """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
-    Printed to the terminal only — never written to agent.log. Link params are
-    documented in AUTHENTICATION.md."""
+def _relay_agent_call(config, method, path, body=None):
+    """Agent-authed relay call -> (status, json), or None (after printing why) with no secret."""
     secret = _relay_secret()
     if secret is None:
         print("No relay secret yet: run the agent once with relayEnabled=true.")
+        return None
+    return _relay_http(config["relayUrl"], method, path,
+                       {"X-Agent-Id": _load_agent_id(), "Authorization": f"Bearer {secret}"}, body)
+
+
+def relay_devices(config):
+    """--relay-devices: list this agent's device tokens."""
+    r = _relay_agent_call(config, "GET", "/agent/device-tokens")
+    if r is None:
+        return 1
+    code, toks = r
+    if code != 200 or not isinstance(toks, list):
+        print(f"relay refused the device list (HTTP {code}): "
+              f"{toks.get('error', '') if isinstance(toks, dict) else ''}")
+        return 1
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "never"  # noqa: E731
+    print(f"{'ID':>6}  {'LABEL':<16} {'CREATED':<16}  {'LAST USED':<16}  STATUS")
+    for t in toks:
+        print(f"{t.get('id', ''):>6}  {str(t.get('label') or '')[:16]:<16} {fmt(t.get('createdAt')):<16}  "
+              f"{fmt(t.get('lastUsedAt')):<16}  {'revoked' if t.get('revoked') else 'active'}")
+    if not toks:
+        print("  (no device tokens)")
+    return 0
+
+
+def relay_revoke(config, token_id):
+    """--relay-revoke <id>: revoke one device token (the phone loses relay access)."""
+    r = _relay_agent_call(config, "DELETE", f"/agent/device-tokens/{int(token_id)}")
+    if r is None:
+        return 1
+    code, j = r
+    if code != 200:
+        print(f"relay refused the revoke of token {token_id} (HTTP {code}): {j.get('error', '')}")
+        return 1
+    print(f"Device token {token_id} revoked.")
+    return 0
+
+
+def relay_pair(config):
+    """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
+    Printed to the terminal only — never written to agent.log. Link params are
+    documented in AUTHENTICATION.md. Ctrl-C at the prompt revokes the token."""
+    r = _relay_agent_call(config, "POST", "/agent/device-tokens", {"label": "iPhone"})
+    if r is None:
         return 1
     aid = _load_agent_id()
-    code, j = _relay_http(config["relayUrl"], "POST", "/agent/device-tokens",
-                          {"X-Agent-Id": aid, "Authorization": f"Bearer {secret}"},
-                          {"label": "iPhone"})
+    code, j = r
     if code != 201:
         print(f"relay refused the pairing token (HTTP {code}): {j.get('error', '')}")
         return 1
@@ -3612,6 +3652,15 @@ def relay_pair(config):
     print(f"\n  Match this 4-digit code on your iPhone:   {pin}\n"
           f"\n  Pairing link (a secret — do not share or paste into logs):\n  {url}\n"
           + ("" if qr else "\n  (install `qrencode` to print a QR code here)\n"))
+    tid = j.get("deviceTokenId")
+    print(f"  Device token id: {tid}  (list: --relay-devices, revoke: --relay-revoke {tid})")
+    try:
+        input("  Press Enter when paired, Ctrl-C to cancel and revoke... ")
+    except EOFError:  # no terminal (piped/scripted): keep the token
+        print()
+    except KeyboardInterrupt:
+        print()
+        return relay_revoke(config, tid) if tid is not None else 1
     return 0
 
 
@@ -3624,6 +3673,10 @@ def main(argv=None):
                     help="check GitHub Releases and apply a newer version in-place")
     ap.add_argument("--relay-pair", action="store_true",
                     help="print a relay pairing code + link/QR for the phone and exit")
+    ap.add_argument("--relay-devices", action="store_true",
+                    help="list this agent's relay device tokens and exit")
+    ap.add_argument("--relay-revoke", type=int, metavar="ID",
+                    help="revoke the relay device token with this id and exit")
     args = ap.parse_args(argv)
     if args.check_update:
         status, payload = _fetch_release_update()
@@ -3649,6 +3702,10 @@ def main(argv=None):
     config = load_config()
     if args.relay_pair:
         return relay_pair(config)
+    if args.relay_devices:
+        return relay_devices(config)
+    if args.relay_revoke is not None:
+        return relay_revoke(config, args.relay_revoke)
     bind_host = config.get("bindHost", "0.0.0.0")
     server = CoreGaugeServer((bind_host, int(config["port"])), Handler)
     server.config = config
