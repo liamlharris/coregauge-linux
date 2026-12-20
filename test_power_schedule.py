@@ -143,11 +143,11 @@ def main():
         calls = read_calls(log1)
         sd_bin = env1["PULSE_SHUTDOWN_BIN"]
         check("systemd-run shutdown argv exact",
-              ["systemd-run", "--unit", "pulse-power-shutdown",
+              ["systemd-run", "--unit", "coregauge-power-shutdown",
                "--on-active=30s", sd_bin, "-h", "now"] in calls,
               calls)
         check("systemd-run restart argv exact",
-              ["systemd-run", "--unit", "pulse-power-restart",
+              ["systemd-run", "--unit", "coregauge-power-restart",
                "--on-active=30s", sd_bin, "-r", "now"] in calls,
               calls)
         check("systemctl stop invoked on cancel",
