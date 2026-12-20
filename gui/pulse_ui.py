@@ -2067,6 +2067,9 @@ class CoreGaugeUI:
         return row
 
     def _on_error(self, exc):
+        # Agent unreachable: its last relay state is no longer known.
+        self._relay_state = None
+        self._set_relay_pill(None)
         if self.snap is not None:
             self._set_conn("offline")
             self._set_stale(True, exc.friendly)
