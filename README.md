@@ -38,6 +38,11 @@ python3 gui/pulse_gui.py --start-minimized        # start hidden in system tray
 - **Setup dialog** — host/port/token, Test connection, Scan LAN (:8770
   sweep), this-PC agent panel, poll interval, Dark/Light, launch-at-login.
   Persists to `~/.config/coregauge/config.json` (`chmod 600`, reads legacy `~/.config/pulse-gui/config.json`).
+- **Header pill and badge** — a relay pill ("Relay on" green when the
+  agent's relay WSS is connected, "Relay …" amber while connecting;
+  hidden when the relay is off), read from the additive `relay` key of
+  `/health` each poll, plus a static plan badge ("Free · testing") until
+  entitlement sync lands.
 - **Lightweight** — polling pauses completely while the window is
   iconified (verified: zero fetches while paused, immediate resume).
   Measured here: GUI ~76 MB RSS, ~0.4% CPU at the default 3 s poll. The

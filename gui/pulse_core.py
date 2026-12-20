@@ -702,7 +702,8 @@ class Poller(threading.Thread):
     """Deadline-based snapshot poller.
 
     Light by design (the whole point of the background mode):
-      * ONE thread, one short-lived HTTP GET per tick, no busy loops —
+      * ONE thread, two short-lived HTTP GETs per tick (snapshot + the
+        light /health for relay state), no busy loops —
         it sleeps until the next deadline in <=250 ms slices.
       * pause() zeroes network + CPU entirely (the GUI calls it when the
         window is iconified); resume() polls immediately.

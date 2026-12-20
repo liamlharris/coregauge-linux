@@ -9,7 +9,8 @@ component geometry — all read at runtime from theme.json (the single
 source of truth shared by every CoreGauge platform; see tools/emit_theme.py).
 
 Lightweight contract (the background-monitor promise):
-  * polling lives in ONE deadline-based thread (pulse_core.Poller);
+  * polling lives in ONE deadline-based thread (pulse_core.Poller),
+    two GETs per tick: /snapshot + the light /health (relay state);
   * the window iconified -> polling pauses completely (zero network,
     ~zero CPU); de-iconified -> it resumes and polls immediately;
   * the process list only rebuilds while its page is visible;
