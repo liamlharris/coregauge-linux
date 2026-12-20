@@ -2,7 +2,7 @@
 agent over WSS-less loopback. Asserts: register+connect, frames replay through the
 real handler (auth 401, kill 403 when disabled / 200 + AUDIT when enabled), reconnect
 after the relay drops, no secret in agent.log, and ZERO relay traffic when relayEnabled=false."""
-import base64, hashlib, json, os, socket, subprocess, sys, threading, time, urllib.request
+import base64, hashlib, json, os, shutil, socket, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import agent as A
 import testkit
@@ -18,6 +18,7 @@ def check(name, cond, info=""):
 class FakeRelay:
     def __init__(self):
         self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
+        self.known = True; self.reject_all = False; self.proof = None  # R-5c modes
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
         self.cv = threading.Condition(); self.replies = {}
@@ -37,11 +38,16 @@ class FakeRelay:
             if line.startswith("POST /agent/register"):
                 n = int(h["content-length"])
                 while len(rest) < n: rest += c.recv(4096)
-                self.registers += 1
+                self.registers += 1; self.known = True
+                self.proof = json.loads(rest[:n]).get("tokenProof")
                 body = json.dumps({"ok": True, "agentSecret": "s" * 64}).encode()
                 c.sendall(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
                 c.close(); return
             self.auth = (h.get("authorization"), h.get("x-agent-id"))
+            err = "invalid agent credentials" if self.reject_all else None if self.known else "unknown agent"
+            if err:
+                b = json.dumps({"error": err}).encode()
+                c.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(b), b)); c.close(); return
             if h.get("authorization") != "Bearer " + "s" * 64:
                 c.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"); c.close(); return
             acc = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + GUID).encode()).digest()).decode()
@@ -113,4 +119,24 @@ try:
     check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
 finally:
     victim.kill(); testkit.stop_agent(tmp, proc)
+# --- R-5c: in-process RelayClient against relay-side 401s -------------------
+import tempfile
+rtmp = tempfile.mkdtemp(prefix="pulse_relay_r5c_")
+A.RELAY_SECRET_PATH = os.path.join(rtmp, "relay_secret.json")
+logs = []; A.log = logs.append; A.RelayClient.BACKOFF_CAP = 0.05
+cfg = {"relayUrl": f"http://127.0.0.1:{RPORT}", "port": PORT, "token": TOK}
+def stale_secret():
+    with open(A.RELAY_SECRET_PATH, "w") as f: json.dump({"agentSecret": "s" * 64}, f)
+try:
+    stale_secret(); fr.known = False; c0, r0 = fr.conns, fr.registers
+    rc = A.RelayClient(cfg, "agent-r5c"); rc.start()
+    ok = fr.wait_conns(c0 + 1); rc.stop(); rc.join(5)
+    check("unknown agent -> re-register once with tokenProof -> connected",
+          ok and fr.registers == r0 + 1 and fr.proof == hashlib.sha256(TOK.encode()).hexdigest(), (fr.registers, fr.proof))
+    stale_secret(); fr.reject_all = True; logs.clear()
+    rc = A.RelayClient(cfg, "agent-r5c"); rc.start(); rc.join(15)
+    check("always-401 -> thread exits after 5 with one log line", not rc.is_alive() and
+          sum("credentials rejected 5x" in l for l in logs) == 1, logs)
+finally:
+    fr.reject_all = False; shutil.rmtree(rtmp, ignore_errors=True)
 print(f"PASS {PASS} checks")

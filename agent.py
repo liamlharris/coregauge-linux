@@ -20,6 +20,7 @@ by config flags and denylists.
 
 import atexit
 import base64
+import hashlib
 import hmac
 import json
 import math
@@ -3397,10 +3398,12 @@ def _relay_http(base, method, path, headers, body=None):
         return code, {}
 
 
-def _relay_register(base, agent_id):
-    """Register once; returns (secret|None, status). The secret is stored 0600, never logged."""
-    code, j = _relay_http(base, "POST", "/agent/register",
-                          {}, {"agentId": agent_id, "name": socket.gethostname()})
+def _relay_register(base, agent_id, token):
+    """Register once; returns (secret|None, status). The secret is stored 0600, never logged.
+    tokenProof (sha256 of our X-Pulse-Token) lets the relay rotate the secret of an id we own."""
+    code, j = _relay_http(base, "POST", "/agent/register", {},
+                          {"agentId": agent_id, "name": socket.gethostname(),
+                           "tokenProof": hashlib.sha256(token.encode()).hexdigest()})
     if code == 201 and j.get("agentSecret"):
         fd = os.open(RELAY_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -3417,6 +3420,7 @@ class RelayClient(threading.Thread):
         super().__init__(daemon=True, name="pulse-relay")
         self.base = config["relayUrl"]
         self.agent_id = agent_id
+        self.token = str(config.get("token", ""))
         host = config.get("bindHost", "0.0.0.0")
         self.local = ("127.0.0.1", int(config["port"])) if host in ("0.0.0.0", "::", "") \
             else (host, int(config["port"]))
@@ -3457,9 +3461,24 @@ class RelayClient(threading.Thread):
             resp += chunk
         status = resp.split(b"\r\n", 1)[0].decode("latin-1")
         if " 101 " not in status:
-            sock.close()
-            raise PermissionError(status or "no response") if " 401 " in status \
-                else ConnectionError(f"upgrade refused: {status or 'no response'}")
+            try:
+                if " 401 " not in status:
+                    raise ConnectionError(f"upgrade refused: {status or 'no response'}")
+                head, _, body = resp.partition(b"\r\n\r\n")
+                m = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                want = min(int(m.group(1)), 4096) if m else 0
+                while len(body) < want:
+                    chunk = sock.recv(want - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
+                try:  # relay >= R-5a sends {"error": "unknown agent" | "invalid agent credentials"}
+                    err = json.loads(body).get("error") or ""
+                except (ValueError, AttributeError):
+                    err = ""
+                raise PermissionError(err or status)
+            finally:
+                sock.close()
         return sock
 
     def _handle(self, sock, raw):
@@ -3520,13 +3539,13 @@ class RelayClient(threading.Thread):
                 pass
 
     def run(self):
-        delay, last = 1.0, None
+        delay, last, rejects, reregistered = 1.0, None, 0, False
         while not self._stop_ev.is_set():
             state = None
             try:
                 secret = _relay_secret()
                 if secret is None:
-                    secret, code = _relay_register(self.base, self.agent_id)
+                    secret, code = _relay_register(self.base, self.agent_id, self.token)
                     if secret is None and code == 409:
                         log("relay: agentId already registered on the relay but no local "
                             "secret — ask the relay operator to reset it; relay disabled, LAN unaffected")
@@ -3536,11 +3555,23 @@ class RelayClient(threading.Thread):
                     log("relay: registered (secret stored in relay_secret.json)")
                 t0 = time.monotonic()
                 self._session(secret)
-                last = None  # a connect happened: the next failure is a new state
+                last, rejects, reregistered = None, 0, False  # a connect happened: the next failure is a new state
                 state = "relay: disconnected"
                 if time.monotonic() - t0 > 30:
                     delay = 1.0
-            except PermissionError:
+            except PermissionError as e:
+                if str(e) == "unknown agent" and not reregistered:
+                    reregistered = True  # relay lost its DB: drop the dead secret, re-register once
+                    log("relay: relay does not know this agent (relay data reset?) — re-registering")
+                    try:
+                        os.remove(RELAY_SECRET_PATH)
+                    except OSError:
+                        pass  # can't delete: the stale secret fails again and counts toward the 5
+                    continue
+                rejects += 1
+                if rejects >= 5:
+                    log("relay: credentials rejected 5x — relay disabled until restart; LAN unaffected")
+                    return
                 state = "relay: credentials rejected (401) — check relay_secret.json"
             except (OSError, ValueError, ConnectionError) as e:
                 state = f"relay: disconnected ({type(e).__name__}: {e})"
