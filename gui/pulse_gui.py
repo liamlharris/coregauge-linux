@@ -68,7 +68,8 @@ def main(argv=None):
     ap.add_argument("--shot-exit", action="store_true",
                     help="quit after taking --screenshot")
     ap.add_argument("--start-minimized", action="store_true",
-                    help="start hidden in the system tray")
+                    help="start hidden in the system tray "
+                         "(the window opens if there is no tray)")
     ap.add_argument("--no-tray", action="store_true",
                     help="disable system tray icon (closing window quits)")
     args = ap.parse_args(argv)

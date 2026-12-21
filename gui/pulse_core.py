@@ -694,7 +694,7 @@ def set_autostart(enabled):
             "Type=Application",
             f"Name={APP_NAME}",
             "Comment=Monitor your CoreGauge PC",
-            f'Exec="{sys.executable}" "{script}"',
+            f'Exec="{sys.executable}" "{script}" --start-minimized',
             "Terminal=false",
         ]
         icon = os.path.join(HERE, "icon.png")
