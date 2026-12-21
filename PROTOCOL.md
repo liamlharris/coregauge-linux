@@ -80,7 +80,8 @@ network client.
   tunnel (sent right after every connect and whenever a paired phone buys,
   renews, is refunded or lapses). Absent until the relay has said anything
   (older relays never do). Display only: the agent enforces nothing; the
-  relay's 402 gate is the authority. Kept across reconnects.
+  relay's 402 gate is the authority. Cleared on every new relay connection
+  until that connection's push arrives (absent = unknown, never stale).
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):

@@ -3464,16 +3464,18 @@ class RelayClient(threading.Thread):
         # Last {"mode","entitled","expires"} the relay pushed (None = not yet
         # heard). Display only: the relay enforces entitlement, never us.
         self.entitlement = None
+        self._last_logged_ent = None  # reconnects don't re-log an unchanged state
 
     def _note_entitlement(self, fr):
-        """Store a relay {"type":"entitlement"} push. Kept across reconnects
-        (the relay re-sends right after every connect). Log on change only."""
+        """Store a relay {"type":"entitlement"} push. Reset on every new
+        connection (the relay re-sends right after connect). Log on change."""
         mode, ent, exp = fr.get("mode"), fr.get("entitled"), fr.get("expires")
         if mode not in ("stub", "enforced") or not isinstance(ent, bool) \
                 or not (exp is None or isinstance(exp, str)):
             return
         new = {"mode": mode, "entitled": ent, "expires": exp}
-        if new != self.entitlement:
+        if new != self._last_logged_ent:
+            self._last_logged_ent = new
             log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
                 + (f", expires {exp}" if exp else "") + ")")
         self.entitlement = new
@@ -3562,6 +3564,9 @@ class RelayClient(threading.Thread):
 
     def _session(self, secret):
         sock = self._handshake(secret)
+        # Unknown until THIS connection's push arrives: a relay without the
+        # entitlement push must not leave a stale "premium" on display.
+        self.entitlement = None
         self._sock = sock
         log("relay: connected")
         try:

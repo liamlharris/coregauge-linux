@@ -161,6 +161,8 @@ try:
     check("expiry push -> entitled false, badge Free", hr["premium"]["entitled"] is False and core.plan_label(hr) == "Free", hr)
     push(mode="enforced", entitled="yes", expires=None)
     check("malformed push ignored", health_relay()["premium"]["entitled"] is False)
+    fr.drop(); fr.wait_conns(3); time.sleep(0.3)
+    check("reconnect clears premium until the relay re-pushes (no stale state)", "premium" not in health_relay(), health_relay())
     r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
     check("tunnel still serves requests after pushes", r["status"] == 200, r)
     check("stub mode badge", core.plan_label({"premium": {"mode": "stub", "entitled": True}}) == "Free \u00b7 testing"
