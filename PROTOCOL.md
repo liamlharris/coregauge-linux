@@ -75,6 +75,12 @@ network client.
 - `relay` appears ONLY while relay is enabled (`relayEnabled: true`):
   `connected` mirrors the live relay session (WSS up = true). Additive;
   older clients ignore it. Absence means relay is off.
+- `relay.premium`: `{"mode": "stub"|"enforced", "entitled": bool, "expires":
+  "<RFC3339>"|null}` — the last entitlement state the relay pushed on the
+  tunnel (sent right after every connect and whenever a paired phone buys,
+  renews, is refunded or lapses). Absent until the relay has said anything
+  (older relays never do). Display only: the agent enforces nothing; the
+  relay's 402 gate is the authority. Kept across reconnects.
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):
@@ -378,6 +384,9 @@ replays each one against its own HTTP server over loopback and answers
 `{id, status, body}` with exactly that response. Because it is the same
 handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
+The relay may also push `{"type": "entitlement", "mode", "entitled",
+"expires"}` (no `id`, no reply); the agent stores it for `/health`
+`relay.premium` and logs `relay: premium active|inactive` on change.
 Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded; the agent adds
 an internal `X-CoreGauge-Via-Relay: 1` to every replayed frame (a frame cannot
 set or clear it) so LAN-only routes such as `/relay/device-token` can refuse

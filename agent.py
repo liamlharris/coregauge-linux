@@ -2592,6 +2592,9 @@ class Handler(BaseHTTPRequestHandler):
                 # present only when relayEnabled — its absence is the
                 # client's cue that relay is off.
                 payload["relay"] = {"connected": relay.is_connected()}
+                ent = relay.entitlement
+                if ent is not None:  # additive: absent until the relay says
+                    payload["relay"]["premium"] = dict(ent)
             return self._send(200, payload)
         if not self._authorized():
             return self._reject_unauthorized()
@@ -3458,6 +3461,22 @@ class RelayClient(threading.Thread):
         self._stop_ev = threading.Event()
         self._sock = None
         self._wlock = threading.Lock()
+        # Last {"mode","entitled","expires"} the relay pushed (None = not yet
+        # heard). Display only: the relay enforces entitlement, never us.
+        self.entitlement = None
+
+    def _note_entitlement(self, fr):
+        """Store a relay {"type":"entitlement"} push. Kept across reconnects
+        (the relay re-sends right after every connect). Log on change only."""
+        mode, ent, exp = fr.get("mode"), fr.get("entitled"), fr.get("expires")
+        if mode not in ("stub", "enforced") or not isinstance(ent, bool) \
+                or not (exp is None or isinstance(exp, str)):
+            return
+        new = {"mode": mode, "entitled": ent, "expires": exp}
+        if new != self.entitlement:
+            log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
+                + (f", expires {exp}" if exp else "") + ")")
+        self.entitlement = new
 
     def stop(self):
         self._stop_ev.set()
@@ -3516,6 +3535,8 @@ class RelayClient(threading.Thread):
         """Replay one relay frame through the local HTTP handler; reply {id,status,body}."""
         try:
             fr = json.loads(raw)
+            if isinstance(fr, dict) and fr.get("type") == "entitlement":
+                return self._note_entitlement(fr)  # relay push: no id, no reply
             rid, method, path = fr["id"], fr["method"], fr["path"]
             if method not in ("GET", "POST") or not isinstance(path, str) or not path.startswith("/"):
                 raise ValueError("bad frame")

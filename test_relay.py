@@ -146,6 +146,25 @@ try:
     sys.path.insert(0, os.path.join(HERE, "gui")); import pulse_core as core
     j = core.AgentClient("127.0.0.1", PORT, TOK).relay_device_token()
     check("GUI client can mint via the agent", j.get("deviceToken") == "d" * 43, j)
+    # --- relay entitlement push -> /health relay.premium -> GUI badge -------
+    def health_relay(): return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read()).get("relay", {})
+    check("no premium key before the relay says anything", "premium" not in health_relay(), health_relay())
+    def push(**kw):
+        A._ws_send(fr.sock, 1, json.dumps({"type": "entitlement", **kw}).encode(), mask=False); time.sleep(0.5)
+    push(mode="enforced", entitled=True, expires="2027-01-21T00:00:00Z")
+    hr = health_relay()
+    check("unlock push -> /health premium entitled", hr.get("premium") == {"mode": "enforced", "entitled": True, "expires": "2027-01-21T00:00:00Z"}, hr)
+    check("GUI badge says Premium", core.plan_label(hr) == "Premium")
+    check("unlock logged once", log_of(tmp).count("relay: premium active") == 1)
+    push(mode="enforced", entitled=False, expires=None)
+    hr = health_relay()
+    check("expiry push -> entitled false, badge Free", hr["premium"]["entitled"] is False and core.plan_label(hr) == "Free", hr)
+    push(mode="enforced", entitled="yes", expires=None)
+    check("malformed push ignored", health_relay()["premium"]["entitled"] is False)
+    r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
+    check("tunnel still serves requests after pushes", r["status"] == 200, r)
+    check("stub mode badge", core.plan_label({"premium": {"mode": "stub", "entitled": True}}) == "Free \u00b7 testing"
+          and core.plan_label(None) == "Free")
     check("relay pair AUDITed, device token never logged", "AUDIT RELAY-DEVICE-TOKEN deviceTokenId=7" in log_of(tmp) and "d" * 43 not in log_of(tmp))
     lg = log_of(tmp)
     check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)

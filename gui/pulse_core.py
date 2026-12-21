@@ -88,6 +88,17 @@ def pair_uri(host, port, token, name=""):
     return "coregauge://pair?" + urllib.parse.urlencode(q)
 
 
+def plan_label(relay):
+    """Header badge text from /health's relay object (None = relay off or
+    agent unreachable). premium = {"mode","entitled","expires"} from the relay."""
+    prem = (relay or {}).get("premium") if isinstance(relay, dict) else None
+    if not isinstance(prem, dict):
+        return "Free"
+    if prem.get("mode") == "stub":
+        return "Free \u00b7 testing"
+    return "Premium" if prem.get("entitled") is True else "Free"
+
+
 def parse_pair_uri(raw):
     text = (raw or "").strip()
     if not text.startswith("coregauge://pair?"):

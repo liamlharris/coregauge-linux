@@ -70,7 +70,9 @@ setup:
 Unlock and expiry need nothing from the PC: the phone posts its receipt to
 the relay (`POST /device/entitlement`), the relay opens its 402 gate for that
 device token, and the mark lapses on its own (≤ 72 h) once the subscription
-stops renewing. The agent's tunnel stays up the whole time.
+stops renewing. The agent's tunnel stays up the whole time. The relay also
+pushes the PC an `entitlement` frame on every change, so the desktop app's
+header badge flips between Free and Premium on its own (display only).
 
 **The link and QR are secrets** — they carry the LAN token and the device
 token. Treat them like passwords.
