@@ -144,13 +144,8 @@ try:
     r = fr.call("POST", "/relay/device-token", {"X-Pulse-Token": TOK, "X-CoreGauge-Via-Relay": ""}, "{}")
     check("tunnel can't strip the via-relay marker", r["status"] == 403, r)
     sys.path.insert(0, os.path.join(HERE, "gui")); import pulse_core as core
-    uri = core.relay_ready_pair_uri("10.0.0.5", PORT, TOK, "box")
-    q = dict(urllib.parse.parse_qsl(uri.split("?", 1)[1]))
-    check("GUI pairing QR is relay-ready (LAN + relay in one link)", q.get("deviceToken") == "d" * 43 and q.get("agentId") == aid
-          and q.get("host") == "10.0.0.5" and q.get("token") == TOK and core.parse_pair_uri(uri)["port"] == PORT, q)
-    n = len(fr.dt_calls); core.relay_ready_pair_uri("10.0.0.5", PORT, TOK, "box")
-    check("GUI reuses its token (reopening Settings mints nothing)", len(fr.dt_calls) == n)
-    check("GUI QR falls back to LAN-only when the agent says no", core.relay_ready_pair_uri("h", PORT, "wrong", "") is None)
+    j = core.AgentClient("127.0.0.1", PORT, TOK).relay_device_token()
+    check("GUI client can mint via the agent", j.get("deviceToken") == "d" * 43, j)
     check("relay pair AUDITed, device token never logged", "AUDIT RELAY-DEVICE-TOKEN deviceTokenId=7" in log_of(tmp) and "d" * 43 not in log_of(tmp))
     lg = log_of(tmp)
     check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)

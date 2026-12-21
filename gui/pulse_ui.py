@@ -1560,12 +1560,7 @@ class CoreGaugeUI:
                 qr_slot = Gtk.Box()
                 qr_slot.set_size_request(128, 128)
                 pair_row.pack_start(qr_slot, False, False, 0)
-                link = {"uri": p_uri}  # upgraded in place once relay answers
-                relay_lbl = self._label("Checking relay\u2026", "caption")
-                relay_lbl.set_line_wrap(True)
-                threading.Thread(target=self._pair_qr_worker,
-                                 args=(qr_slot, link, relay_lbl, host_for_url,
-                                       ag.get("port"), full_tok),
+                threading.Thread(target=self._qr_worker, args=(qr_slot, p_uri),
                                  daemon=True).start()
                 pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 pv.set_valign(Gtk.Align.CENTER)
@@ -1574,10 +1569,9 @@ class CoreGaugeUI:
                 pv.pack_start(code_lbl, False, False, 0)
                 copy_pair = Gtk.Button(label="Copy pairing link")
                 copy_pair.get_style_context().add_class("btn")
-                copy_pair.connect("clicked", lambda b, lk=link:
-                                  self._copy(lk["uri"], "Pairing link"))
+                copy_pair.connect("clicked", lambda b, u=p_uri:
+                                  self._copy(u, "Pairing link"))
                 pv.pack_start(copy_pair, False, False, 0)
-                pv.pack_start(relay_lbl, False, False, 0)
                 pair_row.pack_start(pv, True, True, 0)
                 card.pack_start(pair_row, False, False, 0)
 
@@ -1754,25 +1748,6 @@ class CoreGaugeUI:
 
     def _qr_worker(self, slot, uri):
         GLib.idle_add(self._fill_qr, slot, self._qr_png(uri))
-
-    def _pair_qr_worker(self, slot, link, relay_lbl, host, port, token):
-        """Pairing QR: relay-ready when the agent's relay is on, so a phone
-        paired during the free trial needs no re-pairing after it buys
-        Premium. Falls back to the LAN-only link (still fully usable)."""
-        uri = core.relay_ready_pair_uri(host, port, token, socket.gethostname())
-        if uri:
-            link["uri"] = uri
-            note = ("Relay-ready: after Premium, your phone reaches this PC "
-                    "from anywhere \u2014 no re-pairing.")
-        else:
-            note = "Home network only right now (relay off or unreachable)."
-
-        def _set_note():
-            if relay_lbl.get_parent() is not None:  # settings still open
-                relay_lbl.set_text(note)
-            return False
-        GLib.idle_add(_set_note)
-        GLib.idle_add(self._fill_qr, slot, self._qr_png(link["uri"]))
 
     def _fill_qr(self, slot, png_bytes):
         if slot.get_parent() is None:  # settings closed before QR was ready

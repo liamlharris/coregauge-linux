@@ -24,10 +24,4 @@ for uri in (f"coregauge://pair?token=t1&code={bad}&host=1.2.3.4&port=8770",
         raise AssertionError(f"hash not enforced: {uri}")
     except ValueError:
         pass
-# desktop-app relay-ready link: LAN hash in code=, relay fields alongside
-import urllib.parse  # noqa: E402
-rr = p.relay_pair_uri("1.2.3.4", 8770, "t1", "box", "https://relay.example", "a1", "d1")
-q = dict(urllib.parse.parse_qsl(rr.split("?", 1)[1]))
-assert q["relay"] == "https://relay.example" and q["agentId"] == "a1" and q["deviceToken"] == "d1", q
-assert p.parse_pair_uri(rr) == {"host": "1.2.3.4", "port": 8770, "token": "t1", "code": good, "name": "box"}
 print("test_pair_uri: ok")
