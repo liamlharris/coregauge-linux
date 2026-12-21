@@ -64,13 +64,20 @@ net_explain() {
 }
 
 # ---------- python ----------
-PY="$(command -v python3 || true)"
+# why /usr/bin/python3 first: an agent/Hermes shell puts its (rotating) venv first on
+# PATH, so `command -v python3` can bake a dead interpreter path into the unit and the
+# desktop launcher (203/EXEC at boot, observed 2026-12-21). The agent is stdlib-only,
+# so any system python3 >= 3.9 works; PATH is only the fallback.
+PY=""
+for cand in /usr/bin/python3 "$(command -v python3 || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+        PY="$cand"
+        break
+    fi
+done
 if [ -z "$PY" ]; then
-    warn "python3 not found. Install it first (e.g. sudo apt install python3)."
-    exit 1
-fi
-if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
-    warn "$PY is older than 3.9 — the agent needs 3.9+."
+    warn "python3 >= 3.9 not found. Install it first (e.g. sudo apt install python3)."
     exit 1
 fi
 
