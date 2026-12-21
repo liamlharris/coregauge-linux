@@ -3481,7 +3481,7 @@ class RelayClient(threading.Thread):
                 sock.close()
         return sock
 
-    def _handle(self, sock, raw):
+    def _relay_dispatch(self, sock, raw):
         """Replay one relay frame through the local HTTP handler; reply {id,status,body}."""
         try:
             fr = json.loads(raw)
@@ -3530,7 +3530,7 @@ class RelayClient(threading.Thread):
                 elif op == 8:
                     raise ConnectionError("relay sent close")
                 elif op == 1:
-                    threading.Thread(target=self._handle, args=(sock, data), daemon=True).start()
+                    threading.Thread(target=self._relay_dispatch, args=(sock, data), daemon=True).start()
         finally:
             self._sock = None
             try:
