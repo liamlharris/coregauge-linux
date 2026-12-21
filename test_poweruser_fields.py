@@ -797,6 +797,46 @@ _s21._last_collect_mono = _time.monotonic() - 2.5
 _s21.collect_now()
 check(_calls21[0] == 2, "collect_now: collects again once age > 2 s")
 
+# ---- 22. System VRAM: nvidia-smi memory.used/total (MiB) -> GB floats,
+# and the no-GPU path (nvidia-smi absent) serves gpu: null cleanly.
+_t22 = [5000.0]
+_s22 = mod.Sampler({}, clock=lambda: _t22[0])
+_rows22 = ["NVIDIA GeForce RTX 4080, 48, 14, 15053, 16376\n",
+           "NVIDIA GeForce RTX 4080, 48, 14, [N/A], 16376\n"]
+real_spawn22 = mod._gpu_spawn
+mod._gpu_spawn = lambda fields, timeout, clock=None: (
+    ("ok", _rows22.pop(0), None) if fields == mod._GPU_QUERY_FIELDS
+    else ("ok", "127.0, 0x0\n", None))
+try:
+    _s22._poll_gpu(_t22[0])
+    _g22 = _s22._gpu or {}
+    check(_g22.get("memoryUsedGB") == 14.7 and _g22.get("memoryTotalGB") == 15.99,
+          "vram: 15053/16376 MiB -> 14.7/15.99 GB")
+    check(all(isinstance(_g22.get(k), float)
+              for k in ("memoryUsedGB", "memoryTotalGB")), "vram: floats")
+    _t22[0] += 2.0
+    _s22._poll_gpu(_t22[0])
+    check(_s22._gpu is None, "vram: [N/A] memory field -> whole gpu object null")
+finally:
+    mod._gpu_spawn = real_spawn22
+
+
+def _no_smi22(*a, **kw):
+    raise FileNotFoundError("nvidia-smi")
+
+
+real_popen22 = mod.subprocess.Popen
+mod.subprocess.Popen = _no_smi22  # every nvidia-smi spawn goes via Popen
+try:
+    _s22b = mod.Sampler({})
+    _snap22 = _s22b._collect()
+    check("gpu" in _snap22 and _snap22["gpu"] is None,
+          "no-GPU: /snapshot carries gpu: null (key present)")
+    import json as _json22
+    check('"gpu": null' in _json22.dumps(_snap22), "no-GPU: snapshot serializes")
+finally:
+    mod.subprocess.Popen = real_popen22
+
 if FAILS:
     print(f"FAILURES: {len(FAILS)}")
     for f in FAILS:

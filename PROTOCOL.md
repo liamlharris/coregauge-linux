@@ -105,6 +105,10 @@ Field notes:
 - `cpu.temperature`: **may be null** — desktop PCs often expose no CPU thermal sensor
   without vendor tools. Swift client should treat null as "unavailable" (show "n/a").
   `gpu.temperature` comes from `nvidia-smi` and is normally present.
+- `gpu.memoryUsedGB` / `gpu.memoryTotalGB`: system-wide VRAM of the FIRST GPU,
+  from `nvidia-smi memory.used` / `memory.total` (MiB ÷ 1024, 2 dp floats).
+  Never individually null — an unparseable value (e.g. `[N/A]`) nulls the whole
+  `gpu` object. Linux agent is NVIDIA-only: AMD/Intel GPUs report `gpu: null`.
 - `cpu.clockSpeed`: MHz (may be null if unavailable). `cpu.usage`: % of TOTAL capacity
   (all cores = 100%), matching Task Manager semantics.
 - `disk`: rates for the system disk; `usedGB`/`totalGB` for the C: volume.
