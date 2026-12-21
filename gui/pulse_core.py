@@ -88,6 +88,42 @@ def pair_uri(host, port, token, name=""):
     return "coregauge://pair?" + urllib.parse.urlencode(q)
 
 
+def relay_pair_uri(host, port, token, name, relay, agent_id, device_token):
+    """LAN pairing link plus the relay fields (relay/agentId/deviceToken), so
+    one scan gives the phone both transports: free LAN now, and the relay the
+    moment the user buys Premium — no re-pairing. code= stays the LAN hash
+    (relay-aware clients only display it; the match code doesn't change)."""
+    code = pair_code(host, port, token)
+    q = {"v": "1", "host": host, "port": str(int(port)), "code": code, "token": token,
+         "relay": relay, "agentId": agent_id, "deviceToken": device_token}
+    if name:
+        q["name"] = name
+    return "coregauge://pair?" + urllib.parse.urlencode(q)
+
+
+_RELAY_PAIR_CACHE = {}
+
+
+def relay_ready_pair_uri(host, port, token, name, timeout=12.0):
+    """Ask the local agent (POST /relay/device-token over loopback) for a relay
+    deviceToken and return a relay-ready pairing link, or None when relay is
+    off / not registered / unreachable (callers keep the LAN-only link).
+    One token per (port, token) per GUI process: reopening Settings must not
+    mint a new device token each time. Blocking — call from a worker thread."""
+    key = (int(port), token)
+    fields = _RELAY_PAIR_CACHE.get(key)
+    if fields is None:
+        try:
+            r = AgentClient("127.0.0.1", port, token, timeout=timeout).relay_pair()
+        except AgentError:
+            return None
+        if not all(isinstance(r.get(k), str) and r.get(k)
+                   for k in ("relayUrl", "agentId", "deviceToken")):
+            return None
+        fields = _RELAY_PAIR_CACHE[key] = (r["relayUrl"], r["agentId"], r["deviceToken"])
+    return relay_pair_uri(host, port, token, name, *fields)
+
+
 def parse_pair_uri(raw):
     text = (raw or "").strip()
     if not text.startswith("coregauge://pair?"):
@@ -377,6 +413,10 @@ class AgentClient:
 
     def power(self, action):
         return self._request("POST", "/power", {"action": action}, auth=True)
+
+    def relay_pair(self, label="This PC (Linux app)"):
+        """POST /relay/device-token: mint a relay deviceToken via the agent."""
+        return self._request("POST", "/relay/device-token", {"name": label}, auth=True)
 
 
 def validate_snapshot(snap):

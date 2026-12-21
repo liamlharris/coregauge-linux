@@ -2,7 +2,7 @@
 agent over WSS-less loopback. Asserts: register+connect, frames replay through the
 real handler (auth 401, kill 403 when disabled / 200 + AUDIT when enabled), reconnect
 after the relay drops, no secret in agent.log, and ZERO relay traffic when relayEnabled=false."""
-import base64, hashlib, json, os, shutil, socket, subprocess, sys, threading, time, urllib.request
+import base64, hashlib, json, os, shutil, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import agent as A
 import testkit
@@ -95,6 +95,13 @@ check("relayEnabled=false: no connect, no register", fr.conns == 0 and fr.regist
 check("relayEnabled=false: no relay secret file", not os.path.exists(os.path.join(tmp, "relay_secret.json")))
 h0 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
 check("relayEnabled=false: no relay key in /health", "relay" not in h0, sorted(h0))
+def lan_pair(tok=TOK, body=b'{"name": "iPhone"}'):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/relay/device-token", data=body, method="POST",
+                                 headers={"Content-Type": "application/json", **({"X-Pulse-Token": tok} if tok else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r: return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+check("relayEnabled=false: POST /relay/device-token -> 409", lan_pair()[0] == 409)
 testkit.stop_agent(tmp, proc)
 # --- enabled ---------------------------------------------------------------
 tmp, proc = testkit.start_agent(os.path.join(HERE, "agent.py"), PORT, TOK, prefix="pulse_relay_on_",
@@ -124,6 +131,27 @@ try:
     check("reconnects after relay drop", fr.wait_conns(2))
     r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
     check("works after reconnect", r["status"] == 200, r)
+    # --- premium upgrade: LAN-paired phone gets relay creds, no re-pair ----
+    check("POST /relay/device-token without token -> 401", lan_pair(tok=None)[0] == 401)
+    fr.dt_calls.clear()
+    st, j = lan_pair()
+    check("POST /relay/device-token over LAN -> 200 relay fields", st == 200 and j.get("deviceToken") == "d" * 43
+          and j.get("agentId") == aid and j.get("relayUrl") == f"http://127.0.0.1:{RPORT}" and j.get("deviceTokenId") == 7, (st, j))
+    check("/relay/device-token mints one agent-authed device token", [c[:2] for c in fr.dt_calls] == [("POST", "/agent/device-tokens")]
+          and fr.dt_calls[0][2] == "Bearer " + "s" * 64, fr.dt_calls)
+    r = fr.call("POST", "/relay/device-token", {"X-Pulse-Token": TOK, "Content-Type": "application/json"}, "{}")
+    check("/relay/device-token through the relay tunnel -> 403 (LAN-only)", r["status"] == 403, r)
+    r = fr.call("POST", "/relay/device-token", {"X-Pulse-Token": TOK, "X-CoreGauge-Via-Relay": ""}, "{}")
+    check("tunnel can't strip the via-relay marker", r["status"] == 403, r)
+    sys.path.insert(0, os.path.join(HERE, "gui")); import pulse_core as core
+    uri = core.relay_ready_pair_uri("10.0.0.5", PORT, TOK, "box")
+    q = dict(urllib.parse.parse_qsl(uri.split("?", 1)[1]))
+    check("GUI pairing QR is relay-ready (LAN + relay in one link)", q.get("deviceToken") == "d" * 43 and q.get("agentId") == aid
+          and q.get("host") == "10.0.0.5" and q.get("token") == TOK and core.parse_pair_uri(uri)["port"] == PORT, q)
+    n = len(fr.dt_calls); core.relay_ready_pair_uri("10.0.0.5", PORT, TOK, "box")
+    check("GUI reuses its token (reopening Settings mints nothing)", len(fr.dt_calls) == n)
+    check("GUI QR falls back to LAN-only when the agent says no", core.relay_ready_pair_uri("h", PORT, "wrong", "") is None)
+    check("relay pair AUDITed, device token never logged", "AUDIT RELAY-DEVICE-TOKEN deviceTokenId=7" in log_of(tmp) and "d" * 43 not in log_of(tmp))
     lg = log_of(tmp)
     check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
 finally:
