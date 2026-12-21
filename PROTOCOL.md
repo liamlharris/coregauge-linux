@@ -75,6 +75,13 @@ network client.
 - `relay` appears ONLY while relay is enabled (`relayEnabled: true`):
   `connected` mirrors the live relay session (WSS up = true). Additive;
   older clients ignore it. Absence means relay is off.
+- `relay.premium`: `{"mode": "stub"|"enforced", "entitled": bool, "expires":
+  "<RFC3339>"|null}` — the last entitlement state the relay pushed on the
+  tunnel (sent right after every connect and whenever a paired phone buys,
+  renews, is refunded or lapses). Absent until the relay has said anything
+  (older relays never do). Display only: the agent enforces nothing; the
+  relay's 402 gate is the authority. Cleared on every new relay connection
+  until that connection's push arrives (absent = unknown, never stale).
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):
@@ -350,6 +357,24 @@ Body: `{"action": "shutdown" | "restart" | "cancel"}`
   source IP**; so are 401 rejections (`AUDIT 401 unauthorized <METHOD> <path> from <ip>`)
   and refused self-kills. Log lines are prefixed `AUDIT` for easy grepping.
 
+### POST /relay/device-token  (LAN only)
+Body: `{"name": "<phone name>"}` (optional; `label` accepted as an alias).
+Mints a relay `deviceToken` for a client that is **already paired over the
+LAN**, so a phone that paired during the free trial picks up the relay
+silently when the user buys Premium — no terminal, no re-scan. The agent asks
+the relay (`POST /agent/device-tokens`, agent-authed, same as `--relay-pair`).
+→ 200 `{"relayUrl": "https://…", "agentId": "…", "deviceToken": "…", "deviceTokenId": 7}`
+→ 401 bad/missing token; 403 the request came through the relay tunnel
+  (a relay client already has a deviceToken); 409 relay disabled or the agent
+  is not registered with the relay yet; 503 relay unreachable; 502 the relay
+  refused the mint. Clients treat any non-200 as "try again later"; older
+  agents answer 404.
+- Entitlement is **not** decided here: the token only lets the phone reach the
+  relay, which still answers 402 until the phone posts a valid receipt to
+  `POST /device/entitlement`, and again after that mark expires.
+- AUDIT-logged as `AUDIT RELAY-DEVICE-TOKEN deviceTokenId=<id> from <ip>`;
+  the token itself is never logged.
+
 ## Relay transport
 
 Optional (`relayEnabled`, default on). Transport only — the v1 wire schema is
@@ -360,7 +385,13 @@ replays each one against its own HTTP server over loopback and answers
 `{id, status, body}` with exactly that response. Because it is the same
 handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
-Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded. Per-request
+The relay may also push `{"type": "entitlement", "mode", "entitled",
+"expires"}` (no `id`, no reply); the agent stores it for `/health`
+`relay.premium` and logs `relay: premium active|inactive` on change.
+Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded; the agent adds
+an internal `X-CoreGauge-Via-Relay: 1` to every replayed frame (a frame cannot
+set or clear it) so LAN-only routes such as `/relay/device-token` can refuse
+tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.

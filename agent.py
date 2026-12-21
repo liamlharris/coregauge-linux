@@ -2592,6 +2592,9 @@ class Handler(BaseHTTPRequestHandler):
                 # present only when relayEnabled — its absence is the
                 # client's cue that relay is off.
                 payload["relay"] = {"connected": relay.is_connected()}
+                ent = relay.entitlement
+                if ent is not None:  # additive: absent until the relay says
+                    payload["relay"]["premium"] = dict(ent)
             return self._send(200, payload)
         if not self._authorized():
             return self._reject_unauthorized()
@@ -2695,7 +2698,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._kill(body)
         if path == "/power":
             return self._power(body)
+        if path == "/relay/device-token":
+            return self._relay_pair(body)
         return self._send(404, {"error": "not found"})
+
+    def _relay_pair(self, body: dict):
+        """POST /relay/device-token — mint a relay deviceToken for an ALREADY-paired
+        client (PROTOCOL.md "Relay pairing over LAN"). This is how a phone
+        that paired LAN-only during the trial becomes relay-ready when the
+        user buys Premium: no terminal, no re-scan. Entitlement itself stays
+        server-side; this only hands out the relay credential.
+
+        Refused when it arrives through the relay tunnel: a relay client
+        already holds a deviceToken and must not mint more from off-LAN."""
+        if self.headers.get(_RELAY_VIA_HDR):
+            return self._send(403, {"error": "relay pairing is LAN-only"})
+        cfg = self.server.config
+        if not cfg.get("relayEnabled"):
+            return self._send(409, {"error": "relay is disabled on this PC"})
+        label = body.get("name", body.get("label"))
+        if not isinstance(label, str) or not label.strip():
+            label = "iPhone"
+        status, payload = relay_mint_device_token(cfg, label.strip()[:32])
+        if status == 503 and payload.get("error") == "relay not registered yet":
+            status = 409
+        if status == 201:
+            log(f"AUDIT RELAY-DEVICE-TOKEN deviceTokenId={payload.get('deviceTokenId')} "
+                f"from {self._client_ip()}")
+            return self._send(200, payload)
+        return self._send(status, payload)
 
     def _kill(self, body: dict):
         cfg = self.server.config
@@ -3318,6 +3349,9 @@ def _startup_update_check(current: str = APP_VERSION,
 # Minimal hand-rolled RFC6455 client (stdlib only: agent has no pip deps).
 RELAY_SECRET_PATH = os.path.join(HERE, "relay_secret.json")  # 0600, git-ignored
 _RELAY_HDRS = ("X-Pulse-Token", "Content-Type", "Accept")
+# Set by _relay_dispatch on every replayed frame (never copied from the frame:
+# only _RELAY_HDRS pass), so handlers can tell tunnel traffic from LAN.
+_RELAY_VIA_HDR = "X-CoreGauge-Via-Relay"
 _WS_MAX = 2 * 1024 * 1024
 
 
@@ -3427,6 +3461,24 @@ class RelayClient(threading.Thread):
         self._stop_ev = threading.Event()
         self._sock = None
         self._wlock = threading.Lock()
+        # Last {"mode","entitled","expires"} the relay pushed (None = not yet
+        # heard). Display only: the relay enforces entitlement, never us.
+        self.entitlement = None
+        self._last_logged_ent = None  # reconnects don't re-log an unchanged state
+
+    def _note_entitlement(self, fr):
+        """Store a relay {"type":"entitlement"} push. Reset on every new
+        connection (the relay re-sends right after connect). Log on change."""
+        mode, ent, exp = fr.get("mode"), fr.get("entitled"), fr.get("expires")
+        if mode not in ("stub", "enforced") or not isinstance(ent, bool) \
+                or not (exp is None or isinstance(exp, str)):
+            return
+        new = {"mode": mode, "entitled": ent, "expires": exp}
+        if new != self._last_logged_ent:
+            self._last_logged_ent = new
+            log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
+                + (f", expires {exp}" if exp else "") + ")")
+        self.entitlement = new
 
     def stop(self):
         self._stop_ev.set()
@@ -3485,6 +3537,8 @@ class RelayClient(threading.Thread):
         """Replay one relay frame through the local HTTP handler; reply {id,status,body}."""
         try:
             fr = json.loads(raw)
+            if isinstance(fr, dict) and fr.get("type") == "entitlement":
+                return self._note_entitlement(fr)  # relay push: no id, no reply
             rid, method, path = fr["id"], fr["method"], fr["path"]
             if method not in ("GET", "POST") or not isinstance(path, str) or not path.startswith("/"):
                 raise ValueError("bad frame")
@@ -3496,7 +3550,7 @@ class RelayClient(threading.Thread):
         try:
             c = http.client.HTTPConnection(*self.local, timeout=5)
             c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
-                      headers={**hdrs, "Connection": "close"})
+                      headers={**hdrs, _RELAY_VIA_HDR: "1", "Connection": "close"})
             r = c.getresponse()
             status, body = r.status, r.read().decode("utf-8", "replace")
             c.close()
@@ -3510,6 +3564,9 @@ class RelayClient(threading.Thread):
 
     def _session(self, secret):
         sock = self._handshake(secret)
+        # Unknown until THIS connection's push arrives: a relay without the
+        # entitlement push must not leave a stale "premium" on display.
+        self.entitlement = None
         self._sock = sock
         log("relay: connected")
         try:
@@ -3627,18 +3684,39 @@ def relay_revoke(config, token_id):
     return 0
 
 
+def relay_mint_device_token(config, label="iPhone"):
+    """Mint one relay deviceToken (agent-authed) -> (status, payload).
+    201 payload: {relayUrl, agentId, deviceToken, deviceTokenId} — the relay
+    fields of a pairing link. Errors: 503 no secret / relay unreachable,
+    502 relay refused. Never prints, never logs the token."""
+    secret = _relay_secret()
+    if secret is None:
+        return 503, {"error": "relay not registered yet"}
+    try:
+        code, j = _relay_http(config["relayUrl"], "POST", "/agent/device-tokens",
+                              {"X-Agent-Id": _load_agent_id(),
+                               "Authorization": f"Bearer {secret}"}, {"label": label})
+    except (OSError, ValueError) as e:
+        return 503, {"error": f"relay unreachable ({type(e).__name__})"}
+    if code != 201 or not isinstance(j, dict) or not j.get("deviceToken"):
+        err = j.get("error", "") if isinstance(j, dict) else ""
+        return 502, {"error": f"relay refused the pairing token (HTTP {code}) {err}".strip()}
+    return 201, {"relayUrl": config["relayUrl"], "agentId": _load_agent_id(),
+                 "deviceToken": j["deviceToken"], "deviceTokenId": j.get("deviceTokenId")}
+
+
 def relay_pair(config):
     """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
     Printed to the terminal only — never written to agent.log. Link params are
     documented in AUTHENTICATION.md. Ctrl-C at the prompt revokes the token."""
-    r = _relay_agent_call(config, "POST", "/agent/device-tokens", {"label": "iPhone"})
-    if r is None:
+    if _relay_secret() is None:
+        print("No relay secret yet: run the agent once with relayEnabled=true.")
         return 1
-    aid = _load_agent_id()
-    code, j = r
+    code, j = relay_mint_device_token(config)
     if code != 201:
-        print(f"relay refused the pairing token (HTTP {code}): {j.get('error', '')}")
+        print(j.get("error", ""))
         return 1
+    aid = j["agentId"]
     pin = f"{secrets.randbelow(10000):04d}"
     q = lambda v: quote(str(v), safe="")  # noqa: E731
     # host/port let the phone prefill direct-LAN pairing — the QR alone suffices

@@ -492,10 +492,10 @@ class CoreGaugeUI:
         self.relay_pill[0].set_no_show_all(True)
         self.relay_pill[0].hide()
         header.pack_start(self.relay_pill[0], False, False, 0)
-        self.plan_badge = Gtk.Label(label="Free · testing")
+        self.plan_badge = Gtk.Label(label="Free")
         self.plan_badge.get_style_context().add_class("sys-badge")
-        # shortcut: static tier label — replace with an entitlement check
-        # when StoreKit/Stripe sync lands (relay is the premium feature).
+        # Driven by /health relay.premium (pushed by the relay when a paired
+        # phone buys, renews or lapses) — see _set_plan_badge.
         header.pack_start(self.plan_badge, False, False, 0)
         self.pc_label = Gtk.Label(label="CoreGauge")
         self.pc_label.get_style_context().add_class("card-title")
@@ -613,6 +613,9 @@ class CoreGaugeUI:
                 NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
             lbl.override_color(NORMAL, _gdk_rgba(self.theme, self.scheme, tok_key, 1.0))
             lbl.set_text(text)
+
+    def _set_plan_badge(self, relay):
+        self.plan_badge.set_text(core.plan_label(relay))
 
     def _set_relay_pill(self, relay):
         """relay: None = off/unknown (pill hidden) or {"connected": bool}."""
@@ -1983,6 +1986,7 @@ class CoreGaugeUI:
             self.state = "connected"
         self._set_conn("connected")
         self._set_relay_pill(self._relay_state)
+        self._set_plan_badge(self._relay_state)
         self._set_stale(False)
         ctx = self.dash_content.get_style_context()
         if ctx.has_class("dimmed"):

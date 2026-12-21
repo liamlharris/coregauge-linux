@@ -49,8 +49,30 @@ link and QR — terminal only, never `agent.log`:
 
 `code=` has two meanings. In a LAN link (no `relay=`/`deviceToken=`) it is
 the deterministic hash of `host:port:token` and clients reject a mismatch.
-In a `--relay-pair` link (both `relay=` and `deviceToken=` present) it is a
-random PIN; clients skip the hash check and just show it for matching.
+In a relay link (both `relay=` and `deviceToken=` present) clients skip the
+hash check and just show it for matching (`--relay-pair` puts a random PIN
+there).
+
+## Premium without re-pairing
+
+The goal: pair once (free, LAN), try it, buy Premium, and the relay just
+works away from home. Two paths make the phone relay-ready with no extra
+setup:
+
+- The desktop app's QR stays LAN-only on purpose: right after pairing,
+  while on the LAN, the phone calls `POST /relay/device-token` with its
+  `X-Pulse-Token` and stores the returned relay fields. Each phone gets its
+  own device token, so entitlement (keyed per token at the relay) is never
+  shared between two phones that scanned the same QR, and showing the QR
+  mints nothing. Phones that paired before this existed pick it up the same
+  way. LAN-only: refused (403) when it arrives through the tunnel.
+
+Unlock and expiry need nothing from the PC: the phone posts its receipt to
+the relay (`POST /device/entitlement`), the relay opens its 402 gate for that
+device token, and the mark lapses on its own (≤ 72 h) once the subscription
+stops renewing. The agent's tunnel stays up the whole time. The relay also
+pushes the PC an `entitlement` frame on every change, so the desktop app's
+header badge flips between Free and Premium on its own (display only).
 
 **The link and QR are secrets** — they carry the LAN token and the device
 token. Treat them like passwords.
