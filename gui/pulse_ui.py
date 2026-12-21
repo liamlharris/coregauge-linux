@@ -1180,7 +1180,7 @@ class CoreGaugeUI:
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.get_style_context().add_class("cancel-btn")
         cancel_btn.set_halign(Gtk.Align.CENTER)
-        cancel_btn.connect("clicked", lambda b: self._power_worker("cancel"))
+        cancel_btn.connect("clicked", lambda b: self._power_send("cancel"))
         self.pend_card.pack_start(self.pend_count, False, False, 0)
         self.pend_card.pack_start(self.pend_caption, False, False, 0)
         self.pend_card.pack_start(cancel_btn, False, False, 0)
@@ -1228,8 +1228,11 @@ class CoreGaugeUI:
         resp = dlg.run()
         dlg.destroy()
         if resp == Gtk.ResponseType.OK:
-            threading.Thread(target=self._power_worker, args=(action,),
-                             daemon=True).start()
+            self._power_send(action)
+
+    def _power_send(self, action):
+        threading.Thread(target=self._power_worker, args=(action,),
+                         daemon=True).start()
 
     def _power_worker(self, action):
         client = self._client()
@@ -1247,7 +1250,10 @@ class CoreGaugeUI:
         if not res.get("ok", False):
             detail = res.get("detail") or ""
             rc = res.get("returncode")
-            if detail:
+            if action == "cancel" and (rc == 1116 or "no pending" in detail.lower()):
+                self._hide_pending()
+                self._toast("Nothing to cancel.")
+            elif detail:
                 self._toast(f"Agent reported: {detail}", True)
             else:
                 self._toast(f"Agent reported failure (exit {rc})", True)
@@ -1342,6 +1348,7 @@ class CoreGaugeUI:
         interval_w = self._set.get("interval")
         old_host = str(self.cfg.get("host", "")).strip()
         old_port = int(self.cfg.get("port", 8770))
+        old_token = self.cfg.get("token", "")
         new_host = host_w.get_text().strip() if host_w is not None else old_host
         try:
             new_port = (int(port_w.get_text().strip() or 8770)
@@ -1364,7 +1371,7 @@ class CoreGaugeUI:
         except OSError as exc:
             self._toast(f"Could not save settings: {exc}", True)
             return
-        if new_host != old_host or new_port != old_port:
+        if (new_host, new_port, self.cfg.get("token", "")) != (old_host, old_port, old_token):
             self.snap = None
             self.last_updated = None
             self.state = "connecting" if new_host else "none"

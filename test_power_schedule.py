@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -143,16 +144,22 @@ def main():
         calls = read_calls(log1)
         sd_bin = env1["PULSE_SHUTDOWN_BIN"]
         check("systemd-run shutdown argv exact",
-              ["systemd-run", "--unit", "coregauge-power-shutdown",
-               "--on-active=30s", sd_bin, "-h", "now"] in calls,
+              ["systemd-run", "--no-ask-password", "--unit", "coregauge-power-shutdown",
+               "--on-active=30s", "--timer-property=AccuracySec=1s",
+               sd_bin, "-h", "now"] in calls,
               calls)
         check("systemd-run restart argv exact",
-              ["systemd-run", "--unit", "coregauge-power-restart",
-               "--on-active=30s", sd_bin, "-r", "now"] in calls,
+              ["systemd-run", "--no-ask-password", "--unit", "coregauge-power-restart",
+               "--on-active=30s", "--timer-property=AccuracySec=1s",
+               sd_bin, "-r", "now"] in calls,
               calls)
         check("systemctl stop invoked on cancel",
-              any(c[0] == "systemctl" and c[1] == "stop" for c in calls),
+              any(c[0] == "systemctl" and "stop" in c for c in calls),
               calls)
+        run_at = [i for i, c in enumerate(calls) if c[0] == "systemd-run"]
+        check("a new request stops the timer already pending",
+              any(c[0] == "systemctl" and "stop" in c
+                  for c in calls[run_at[0]:run_at[1]]), calls)
         check("shutdown -c invoked on cancel",
               ["shutdown", "-c"] in calls, calls)
     finally:
@@ -205,9 +212,9 @@ def main():
 
         # Second cancel with nothing pending -> ok:False, no delaySeconds
         st, b = post_power("cancel")
-        check("second cancel -> 200 ok:False no delaySeconds",
-              st == 200 and b.get("ok") is False and "delaySeconds" not in b,
-              (st, b))
+        check("cancel with nothing pending -> 1116, as the apps expect",
+              st == 200 and b == {"ok": False, "action": "cancel", "returncode": 1116,
+                                  "detail": "no pending shutdown"}, (st, b))
 
         calls2 = read_calls(log2)
         check("stub shutdown never fired -h/-r",
@@ -216,6 +223,72 @@ def main():
     finally:
         testkit.stop_agent(tmp2, proc2)
         shutil.rmtree(stub_dir2, ignore_errors=True)
+
+    # ---- Part 3: sleeper runs out; its shutdown is refused; stop fails ----
+    stub_dir3 = tempfile.mkdtemp(prefix="pulse_pwrstub3_")
+    log3 = os.path.join(stub_dir3, "calls.jsonl")
+    env3 = make_stubs(stub_dir3, log3, systemd_ok=False)
+    _write_stub(env3["PULSE_SHUTDOWN_BIN"],
+                f"import json, sys\n"
+                f"open({log3!r}, 'a').write(json.dumps(['shutdown'] + sys.argv[1:]) + '\\n')\n"
+                f"sys.stderr.write('access denied\\n')\nsys.exit(1)\n")
+    tmp3, proc3 = testkit.start_agent(
+        args.agent, PORT, TOKEN, prefix="pulse_pwrs3_",
+        config={"enablePower": True, "powerDelaySeconds": 1}, env=env3)
+    try:
+        post_power("shutdown")
+        agent_log = os.path.join(tmp3, "agent.log")
+        text, deadline = "", time.time() + 10
+        while "shutdown FAILED rc=1" not in text and time.time() < deadline:
+            time.sleep(0.1)
+            text = open(agent_log, encoding="utf-8").read()
+        check("refused fallback shutdown is logged with its reason",
+              "access denied" in text and "shutdown FAILED rc=1" in text, text[-400:])
+        time.sleep(0.2)
+        st, b = post_power("cancel")
+        check("cancel after the sleeper ran out does not claim success",
+              st == 200 and b.get("returncode") == 1116, (st, b))
+
+        # systemd timer pending, but we are not allowed to stop it.
+        _write_stub(env3["PULSE_SYSTEMCTL_BIN"],
+                    "import sys\n"
+                    "if 'show' in sys.argv:\n    print('loaded')\n    sys.exit(0)\n"
+                    "sys.stderr.write('Access denied')\nsys.exit(4)\n")
+        st, b = post_power("cancel")
+        check("failed cancel reports the real reason, not 1116",
+              st == 200 and b == {"ok": False, "action": "cancel", "returncode": 4,
+                                  "detail": "Access denied"}, (st, b))
+
+        # A sleeper left by an earlier run whose pid now belongs to another process.
+        bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        with open(os.path.join(tmp3, "power_state.json"), "w", encoding="utf-8") as f:
+            json.dump({"action": "shutdown", "pid": bystander.pid, "startTicks": 1,
+                       "firedAt": time.time() + 60}, f)
+        post_power("cancel")
+        check("cancel never kills a reused pid", bystander.poll() is None)
+        bystander.kill()
+        bystander.wait()
+    finally:
+        testkit.stop_agent(tmp3, proc3)
+        shutil.rmtree(stub_dir3, ignore_errors=True)
+
+    # ---- Part 4: cancel succeeds even when `shutdown` itself is missing ----
+    stub_dir4 = tempfile.mkdtemp(prefix="pulse_pwrstub4_")
+    env4 = make_stubs(stub_dir4, os.path.join(stub_dir4, "calls.jsonl"), systemd_ok=False)
+    env4["PULSE_SHUTDOWN_BIN"] = os.path.join(stub_dir4, "missing")
+    tmp4, proc4 = testkit.start_agent(
+        args.agent, PORT, TOKEN, prefix="pulse_pwrs4_",
+        config={"enablePower": True, "powerDelaySeconds": 30}, env=env4)
+    try:
+        post_power("restart")
+        st, b = post_power("cancel")
+        check("cancelled sleeper + missing shutdown binary -> ok",
+              st == 200 and b == {"ok": True, "action": "cancel", "delaySeconds": 0}, (st, b))
+        st, b = post_power("cancel")
+        check("nothing cancelled + missing shutdown binary -> 500", st == 500, (st, b))
+    finally:
+        testkit.stop_agent(tmp4, proc4)
+        shutil.rmtree(stub_dir4, ignore_errors=True)
 
     print(f"\n{PASS}/{PASS + FAIL} checks passed")
     sys.exit(1 if FAIL else 0)

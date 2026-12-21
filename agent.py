@@ -22,6 +22,7 @@ import atexit
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -784,12 +785,19 @@ def _uptime_seconds() -> float:
 # here so a cancel AFTER an agent restart can still kill it. Never raises:
 # a lost state file only degrades cancel to 'shutdown -c' + in-memory pid.
 POWER_STATE_PATH = os.path.join(HERE, "power_state.json")
+NOTHING_PENDING_RC = 1116  # Windows ERROR_NO_SHUTDOWN_IN_PROGRESS
+
+
+def _start_ticks(pid: int):
+    st = _proc_stat(pid)
+    return st[4] if st else None
 
 
 def _save_power_state(action: str, pid: int, delay: int) -> None:
     try:
         with open(POWER_STATE_PATH, "w", encoding="utf-8") as f:
             json.dump({"action": action, "pid": pid,
+                       "startTicks": _start_ticks(pid),
                        "firedAt": time.time() + delay}, f)
         os.chmod(POWER_STATE_PATH, 0o600)
     except (OSError, ValueError):
@@ -1017,8 +1025,8 @@ class Sampler(threading.Thread):
         self._last_activity = time.time()  # last authenticated client req
         self._collect_lock = threading.Lock()  # loop vs on-demand collect
         self._last_collect_mono = time.monotonic()
-        # Power scheduler state (systemd-run unit names + sleep fallback pid):
-        self._power_sleeper_pid = None
+        # Power scheduler state (sleep-fallback process):
+        self._power_sleeper = None  # Popen of the pending fallback sleeper
         self._power_sleeper_lock = threading.Lock()
 
     # ---- Adaptive update mode (live vs idle) ----
@@ -2809,7 +2817,7 @@ class Handler(BaseHTTPRequestHandler):
         protocol's powerDelaySeconds, default 10) are implemented with:
           1. systemd-run --unit=coregauge-power-<action> --on-active=<delay>s
              shutdown -h|-r now   (preferred; survives agent restarts;
-             cancel = systemctl cancel)
+             cancel = systemctl stop)
           2. fallback: a detached 'sh -c "sleep <delay>; shutdown ..."'
              (start_new_session — survives agent restarts; cancel kills the
              sleeper pid), then 'shutdown -c' for anything scheduled
@@ -2836,36 +2844,66 @@ class Handler(BaseHTTPRequestHandler):
     def _cancel_pending_sleeper(sampler) -> bool:
         """Kill any pending fallback sleeper (in-memory or persisted) and clear state."""
         with sampler._power_sleeper_lock:
-            sleeper = sampler._power_sleeper_pid
-            sampler._power_sleeper_pid = None
-        if sleeper is None:
+            proc = sampler._power_sleeper
+            sampler._power_sleeper = None
+        pid = None
+        if proc is not None:
+            # poll() reaps a sleeper that already ran out: its pid is free for
+            # reuse then, so it must be neither killed nor counted as pending.
+            if proc.poll() is None:
+                pid = proc.pid
+        else:
             st = _load_power_state()
-            if st is not None:
-                # Only kill the persisted sleeper while it is still
-                # pending: once firedAt has passed the shutdown already
-                # ran, and the pid may since have been REUSED by an
-                # unrelated process.
-                if st.get("firedAt", 0) <= time.time():
-                    _clear_power_state()
-                else:
-                    sleeper = st["pid"]
+            # A sleeper left by a previous agent run: past firedAt, or with a
+            # different start time, the pid belongs to something else by now.
+            if (st is not None and st.get("firedAt", 0) > time.time()
+                    and st.get("startTicks") == _start_ticks(st["pid"])):
+                pid = st["pid"]
         cancelled = False
-        if sleeper is not None:
+        if pid is not None:
             try:
-                os.killpg(sleeper, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)  # start_new_session: pgid == pid
                 cancelled = True
             except OSError:
-                try:
-                    os.kill(sleeper, signal.SIGKILL)
-                    cancelled = True
-                except OSError:
-                    pass
-            try:
-                os.waitpid(sleeper, 0)
-            except OSError:
                 pass
-            _clear_power_state()
+            if proc is not None:
+                proc.wait()
+        _clear_power_state()
         return cancelled
+
+    @staticmethod
+    def _stop_power_timers(run, systemctl_bin: str):
+        """Stop our pending systemd timers -> (stopped any, failed result or None).
+
+        systemctl CANCEL only drops QUEUED jobs — an --on-active timer that is
+        already running needs STOP. is-active/stop answer rc=0 even for MISSING
+        units on some systemd builds (WSL), so LoadState is the only
+        trustworthy "does this unit exist" probe.
+        """
+        stopped, failed = False, None
+        for act in ("shutdown", "restart"):
+            unit = f"coregauge-power-{act}"
+
+            def loaded():
+                state = run([systemctl_bin, "show", f"{unit}.timer",
+                             "--value", "--property=LoadState"])
+                return state.returncode == 0 and state.stdout.strip() == "loaded"
+
+            try:
+                if not loaded():
+                    continue
+                res = run([systemctl_bin, "--no-ask-password", "stop",
+                           f"{unit}.timer", f"{unit}.service"])
+                # A stopped transient timer unloads, whatever stop thought of
+                # the service half.
+                gone = res.returncode == 0 or not loaded()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if gone:
+                stopped = True
+            else:
+                failed = res
+        return stopped, failed
 
     def _power_locked(self, action: str, delay: int):
         shutdown_bin = os.environ.get("PULSE_SHUTDOWN_BIN", "shutdown")
@@ -2873,74 +2911,66 @@ class Handler(BaseHTTPRequestHandler):
         systemctl_bin = os.environ.get("PULSE_SYSTEMCTL_BIN", "systemctl")
 
         def _run(args, timeout=10):
-            return subprocess.run(args, capture_output=True, text=True,
+            return subprocess.run(args, capture_output=True, text=True, errors="replace",
                                   stdin=subprocess.DEVNULL, timeout=timeout)
 
+        # Every action starts by clearing what is already scheduled, so a new
+        # request replaces the old one instead of leaving two pending.
+        cancelled = self._cancel_pending_sleeper(self.server.sampler)
+        stopped, failed = self._stop_power_timers(_run, systemctl_bin)
+        cancelled = cancelled or stopped
+
         if action == "cancel":
-            cancelled = self._cancel_pending_sleeper(self.server.sampler)
-            rc = None
-            detail = ""
-            # 2. our systemd-run units, if loaded. NB: (a) systemctl CANCEL
-            #    only drops QUEUED jobs — an --on-active timer that is
-            #    already running needs STOP so the scheduled shutdown never
-            #    fires; (b) is-active/stop answer rc=0 even for MISSING
-            #    units on some systemd builds (WSL), so LoadState is the
-            #    only trustworthy "does this unit exist" probe.
-            for act in ("shutdown", "restart"):
-                unit = f"coregauge-power-{act}"
-                try:
-                    state = _run([systemctl_bin, "show", f"{unit}.timer",
-                                  "--value", "--property=LoadState"])
-                    if state.returncode == 0 and state.stdout.strip() == "loaded":
-                        res = _run([systemctl_bin, "stop", "--no-block",
-                                    f"{unit}.timer", f"{unit}.service"])
-                        if res.returncode == 0:
-                            cancelled = True
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            # 3. anything scheduled natively (shutdown -c). Positive
-            #    evidence required: some builds (WSL) answer rc 0 from
-            #    `shutdown -c` even with NOTHING pending, so rc alone must
-            #    not claim a cancel. systemd's shutdown writes
-            #    /run/systemd/shutdown/scheduled while a shutdown is
-            #    pending — only count rc==0 when that marker existed
-            #    beforehand. Legacy (non-systemd) shutdown tracking has no
-            #    marker to check; there, trust the rc.
+            # Anything scheduled natively (shutdown -c). Positive evidence
+            # required: systemd's shutdown answers rc 0 even with NOTHING
+            # pending, but writes /run/systemd/shutdown/scheduled while a
+            # shutdown is — only count rc==0 when that marker existed
+            # beforehand. Legacy (non-systemd) shutdown has no marker to
+            # check; there, trust the rc.
             native_pending = os.path.exists("/run/systemd/shutdown/scheduled")
-            legacy_mode = not os.path.isdir("/run/systemd/shutdown")
+            legacy_mode = not os.path.isdir("/run/systemd/system")
+            rc, detail = None, ""
             try:
                 res = _run([shutdown_bin, "-c"])
                 rc = res.returncode
                 detail = (res.stderr or res.stdout or "").strip()
                 if rc == 0 and (native_pending or legacy_mode):
                     cancelled = True
+                elif rc != 0 and native_pending:
+                    failed = res
             except (OSError, subprocess.SubprocessError) as e:
-                log(f"AUDIT POWER cancel from {self._client_ip()}: "
-                    f"cancel command could not run: {e}")
-                return self._send(500, {"error": f"power command failed: {e}"})
+                detail = str(e)
+                if not cancelled and failed is None:
+                    log(f"AUDIT POWER cancel from {self._client_ip()}: "
+                        f"cancel command could not run: {e}")
+                    return self._send(500, {"error": f"power command failed: {e}"})
             log(f"AUDIT POWER cancel from {self._client_ip()}: "
                 f"cancelled={cancelled} rc={rc} {detail}")
-            if not cancelled:
-                # Nothing pending — harmless, report it (Windows analogue:
-                # shutdown -a rc 1116). Never a crash, never ok:true — the
-                # wire contract pins {ok:false, action, returncode, detail}
-                # with NO delaySeconds.
+            if failed is not None:
+                # Something IS still pending and could not be stopped: never
+                # let that read as "cancelled" or "nothing pending".
+                why = (failed.stderr or failed.stdout or "").strip()
+                log(f"AUDIT POWER cancel FAILED rc={failed.returncode} {why}")
                 return self._send(200, {"ok": False, "action": action,
-                                        "returncode": rc if isinstance(rc, int) and rc != 0 else 1,
-                                        "detail": detail or "no pending shutdown"})
+                                        "returncode": failed.returncode,
+                                        "detail": why or "could not cancel the pending action"})
+            if not cancelled:
+                # Harmless. 1116 is what Windows' shutdown /a answers here, and
+                # what the apps look for to tell this from a failed cancel.
+                return self._send(200, {"ok": False, "action": action,
+                                        "returncode": NOTHING_PENDING_RC,
+                                        "detail": "no pending shutdown"})
             return self._send(200, {"ok": True, "action": action,
                                     "delaySeconds": 0})
 
-        # shutdown | restart: cancel any prior pending fallback sleeper first
-        # so double requests never leak orphaned sleepers.
-        self._cancel_pending_sleeper(self.server.sampler)
         flag = "-h" if action == "shutdown" else "-r"
         unit = f"coregauge-power-{action}"
         try:
-            res = _run([systemd_run_bin, "--unit", unit,
-                        f"--on-active={delay}s", shutdown_bin, flag, "now"])
+            # AccuracySec: timers may otherwise fire up to a minute late.
+            res = _run([systemd_run_bin, "--no-ask-password", "--unit", unit,
+                        f"--on-active={delay}s", "--timer-property=AccuracySec=1s",
+                        shutdown_bin, flag, "now"])
             if res.returncode == 0:
-                _clear_power_state()  # no stale fallback sleeper to cancel
                 log(f"AUDIT POWER {action} from {self._client_ip()}: "
                     f"rc=0 systemd-run {unit} delay={delay}s")
                 return self._send(200, {"ok": True, "action": action,
@@ -2948,25 +2978,33 @@ class Handler(BaseHTTPRequestHandler):
             detail = (res.stderr or res.stdout or "").strip()
         except (OSError, subprocess.SubprocessError) as e:
             detail = str(e)
-        # Fallback: detached sleeper (no systemd / systemd-run unavailable)
+        # Fallback: detached sleeper (no systemd / systemd-run unavailable).
+        # It outlives this request, so a refused shutdown can only be logged.
         try:
-            proc = subprocess.Popen(
-                ["sh", "-c", f"sleep {delay}; {shutdown_bin} {flag} now"],
-                start_new_session=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            with self.server.sampler._power_sleeper_lock:
-                self.server.sampler._power_sleeper_pid = proc.pid
-            _save_power_state(action, proc.pid, delay)
-            log(f"AUDIT POWER {action} from {self._client_ip()}: "
-                f"sleep-fallback pid={proc.pid} delay={delay}s "
-                f"(systemd-run unavailable: {detail[:120]})")
-            return self._send(200, {"ok": True, "action": action,
-                                    "delaySeconds": delay})
+            try:
+                out = open(LOG_PATH, "ab")
+            except OSError:  # an unwritable log must not block the action
+                out = open(os.devnull, "ab")
+            with out:
+                proc = subprocess.Popen(
+                    ["sh", "-c",
+                     'sleep "$1"; "$2" "$3" now || echo "AUDIT POWER $4 FAILED rc=$?"',
+                     "coregauge-power", str(delay), shutdown_bin, flag, action],
+                    start_new_session=True, stdin=subprocess.DEVNULL,
+                    stdout=out, stderr=out,
+                )
         except (OSError, subprocess.SubprocessError) as e:
             log(f"AUDIT POWER {action} from {self._client_ip()}: "
                 f"command could not run: {e}")
             return self._send(500, {"error": f"power command failed: {e}"})
+        with self.server.sampler._power_sleeper_lock:
+            self.server.sampler._power_sleeper = proc
+        _save_power_state(action, proc.pid, delay)
+        log(f"AUDIT POWER {action} from {self._client_ip()}: "
+            f"sleep-fallback pid={proc.pid} delay={delay}s "
+            f"(systemd-run unavailable: {detail[:120]})")
+        return self._send(200, {"ok": True, "action": action,
+                                "delaySeconds": delay})
 
 
 class CoreGaugeServer(ThreadingHTTPServer):
@@ -3426,6 +3464,8 @@ def _relay_http(base, method, path, headers, body=None):
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
+    except http.client.HTTPException as e:  # not an OSError: would end the relay thread
+        raise ConnectionError(f"bad HTTP response from the relay ({type(e).__name__})") from e
     try:
         return code, json.loads(raw or b"{}")
     except ValueError:
@@ -3506,8 +3546,10 @@ class RelayClient(threading.Thread):
             f"Sec-WebSocket-Version: 13\r\nX-Agent-Id: {self.agent_id}\r\n"
             f"Authorization: Bearer {secret}\r\n\r\n").encode())
         resp = b""
-        while b"\r\n\r\n" not in resp and len(resp) < 8192:
-            chunk = sock.recv(1024)
+        # One byte at a time: the relay pushes its first frame right behind the
+        # 101 response, and reading past the blank line would swallow it.
+        while not resp.endswith(b"\r\n\r\n") and len(resp) < 8192:
+            chunk = sock.recv(1)
             if not chunk:
                 break
             resp += chunk
@@ -3546,7 +3588,6 @@ class RelayClient(threading.Thread):
                     if k in _RELAY_HDRS and isinstance(v, str)}
         except (ValueError, KeyError, TypeError, AttributeError):
             return
-        import http.client
         try:
             c = http.client.HTTPConnection(*self.local, timeout=5)
             c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
@@ -3556,6 +3597,8 @@ class RelayClient(threading.Thread):
             c.close()
         except (OSError, http.client.HTTPException):
             status, body = 504, json.dumps({"error": "agent_timeout"})
+        except (ValueError, AttributeError):  # unencodable path/header, non-string body
+            status, body = 400, json.dumps({"error": "bad request"})
         try:
             with self._wlock:
                 _ws_send(sock, 1, json.dumps({"id": rid, "status": status, "body": body}).encode())
@@ -3798,7 +3841,10 @@ def main(argv=None):
     want_auto = (config.get("autoUpdate", True)
                  and no_auto_flag in ("", "0", "false", "no"))
 
+    updated = threading.Event()
+
     def _restart_after_update(_info):
+        updated.set()
         try:
             rec = getattr(server, "history", None)
             if rec is not None:
@@ -3881,6 +3927,11 @@ def main(argv=None):
             relay.stop()
         recorder.stop()
         server.shutdown()
+    if updated.is_set():
+        # Start the new version in this same process, so an agent run by hand
+        # comes back too, not only one that has a supervisor.
+        server.server_close()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 def lan_ip() -> str:
