@@ -46,3 +46,43 @@ ui._toggle_window()  # restore
 assert ui.win.get_visible(), "FAIL: window not restored"
 assert not ui.toast_box.get_visible(), "FAIL: restore re-showed hidden toast_box"
 print("test_tray_visibility: 1 passed")
+
+# --- start hidden at login: never leave the app running with no way to open it
+import tempfile
+import time
+
+
+class _Sni:
+    def stop(self):
+        pass
+
+
+def late_sni():
+    ui._tray = _Sni()
+    return True
+
+
+ui._quitting = False
+for name, tray, start_sni, wait, again, visible in (
+        ("tray present", _Sni(), lambda: False, 9, False, False),
+        ("no tray yet: keep waiting", Gtk.StatusIcon(), lambda: False, 9, True, False),
+        ("tray appears late", Gtk.StatusIcon(), late_sni, 9, False, False),
+        ("no tray at all: window opens", Gtk.StatusIcon(), lambda: False, -1, False, True)):
+    ui.win.hide()
+    ui._tray, ui._start_sni = tray, start_sni
+    ui._tray_deadline = time.monotonic() + wait
+    assert ui._await_tray() is again, f"FAIL: {name}"
+    assert ui.win.get_visible() is visible, f"FAIL: {name}"
+ui._tray = Gtk.StatusIcon()
+assert ui._on_delete_event(None, None) is False, "FAIL: close hid the app with no tray"
+ui._tray = _Sni()
+assert ui._on_delete_event(None, None) is True, "FAIL: close quit despite a tray"
+
+core = pulse_ui.core
+with tempfile.TemporaryDirectory() as d:
+    core.AUTOSTART_DIR, core.AUTOSTART_PATH = d, os.path.join(d, "coregauge.desktop")
+    assert core.set_autostart(True)
+    line = next(x for x in open(core.AUTOSTART_PATH) if x.startswith("Exec="))
+    assert line.rstrip().endswith('pulse_gui.py" --start-minimized'), f"FAIL: {line}"
+    assert not core.set_autostart(False)
+print("test_tray_visibility: start hidden, close and autostart passed")

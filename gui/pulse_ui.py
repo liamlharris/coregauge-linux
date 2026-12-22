@@ -339,6 +339,8 @@ class MiniBar(Gtk.DrawingArea):
 
 
 # ------------------------------------------------------------------- UI ----
+TRAY_WAIT_SECONDS = 15  # --start-minimized: how long to wait for a tray
+
 
 class CoreGaugeUI:
     def __init__(self, args, theme):
@@ -379,7 +381,6 @@ class CoreGaugeUI:
         self._update_status_lbl = None
         self._update_check_btn = None
         self._tray = None
-        self._tray_available = False
         self._quitting = False
 
         self._build_window()
@@ -441,9 +442,14 @@ class CoreGaugeUI:
                 and os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower()
                 in ("", "0", "false", "no")):
             self._start_update_check(manual=False)
-        if getattr(self.args, "start_minimized", False) and self._tray_available:
+        if (getattr(self.args, "start_minimized", False)
+                and not getattr(self.args, "no_tray", False)):
             self.win.hide()
             self.poller.pause()
+            # At login the panel may still be starting: give the tray icon a
+            # moment, and show the window if there is no tray to open it from.
+            self._tray_deadline = time.monotonic() + TRAY_WAIT_SECONDS
+            GLib.timeout_add(500, self._await_tray)
 
     # ------------------------------------------------------------ shell ----
 
@@ -1180,7 +1186,7 @@ class CoreGaugeUI:
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.get_style_context().add_class("cancel-btn")
         cancel_btn.set_halign(Gtk.Align.CENTER)
-        cancel_btn.connect("clicked", lambda b: self._power_worker("cancel"))
+        cancel_btn.connect("clicked", lambda b: self._power_send("cancel"))
         self.pend_card.pack_start(self.pend_count, False, False, 0)
         self.pend_card.pack_start(self.pend_caption, False, False, 0)
         self.pend_card.pack_start(cancel_btn, False, False, 0)
@@ -1228,8 +1234,11 @@ class CoreGaugeUI:
         resp = dlg.run()
         dlg.destroy()
         if resp == Gtk.ResponseType.OK:
-            threading.Thread(target=self._power_worker, args=(action,),
-                             daemon=True).start()
+            self._power_send(action)
+
+    def _power_send(self, action):
+        threading.Thread(target=self._power_worker, args=(action,),
+                         daemon=True).start()
 
     def _power_worker(self, action):
         client = self._client()
@@ -1247,7 +1256,10 @@ class CoreGaugeUI:
         if not res.get("ok", False):
             detail = res.get("detail") or ""
             rc = res.get("returncode")
-            if detail:
+            if action == "cancel" and (rc == 1116 or "no pending" in detail.lower()):
+                self._hide_pending()
+                self._toast("Nothing to cancel.")
+            elif detail:
                 self._toast(f"Agent reported: {detail}", True)
             else:
                 self._toast(f"Agent reported failure (exit {rc})", True)
@@ -1342,6 +1354,7 @@ class CoreGaugeUI:
         interval_w = self._set.get("interval")
         old_host = str(self.cfg.get("host", "")).strip()
         old_port = int(self.cfg.get("port", 8770))
+        old_token = self.cfg.get("token", "")
         new_host = host_w.get_text().strip() if host_w is not None else old_host
         try:
             new_port = (int(port_w.get_text().strip() or 8770)
@@ -1364,7 +1377,7 @@ class CoreGaugeUI:
         except OSError as exc:
             self._toast(f"Could not save settings: {exc}", True)
             return
-        if new_host != old_host or new_port != old_port:
+        if (new_host, new_port, self.cfg.get("token", "")) != (old_host, old_port, old_token):
             self.snap = None
             self.last_updated = None
             self.state = "connecting" if new_host else "none"
@@ -2145,20 +2158,44 @@ class CoreGaugeUI:
 
     # ------------------------------------------------------- lifecycle ----
 
-    def _build_tray(self):
-        """Create a system tray indicator (native SNI tray, else Gtk.StatusIcon)."""
-        icon_path = os.path.join(core.HERE, "icon.png")
+    def _start_sni(self):
+        """Native SNI tray; False when no panel offers one (yet)."""
         try:
             import tray_sni
             tray = tray_sni.SNITray(
-                "coregauge", "CoreGauge", icon_path,
+                "coregauge", "CoreGauge", os.path.join(core.HERE, "icon.png"),
                 self._toggle_window, self._quit_app)
-            if tray.start():
-                self._tray = tray
-                self._tray_available = True
-                return
+            if not tray.start():
+                return False
         except Exception:
-            pass
+            return False
+        if isinstance(self._tray, Gtk.StatusIcon):
+            self._tray.set_visible(False)
+        self._tray = tray
+        return True
+
+    def _tray_usable(self):
+        """True when the user can really see our icon. A Gtk.StatusIcon can be
+        created on any desktop; without a tray it is just never embedded."""
+        if isinstance(self._tray, Gtk.StatusIcon):
+            return self._tray.is_embedded()
+        return self._tray is not None
+
+    def _await_tray(self):
+        if self._quitting or self.win.get_visible():
+            return False
+        if self._tray_usable() or self._start_sni():
+            return False
+        if time.monotonic() < self._tray_deadline:
+            return True
+        self._toggle_window()
+        return False
+
+    def _build_tray(self):
+        """Create a system tray indicator (native SNI tray, else Gtk.StatusIcon)."""
+        icon_path = os.path.join(core.HERE, "icon.png")
+        if self._start_sni():
+            return
 
         # legacy X11 fallback: Gtk.StatusIcon (XEmbed systray, no watcher needed)
         menu = Gtk.Menu()
@@ -2182,10 +2219,8 @@ class CoreGaugeUI:
             si.connect("activate", lambda *_: self._toggle_window())
             si.connect("popup-menu", self._on_tray_popup)
             self._tray = si
-            self._tray_available = True
         except Exception:
             self._tray = None
-            self._tray_available = False
 
     def _on_tray_popup(self, icon, button, activate_time):
         self._tray_menu.popup(None, None, Gtk.StatusIcon.position_menu,
@@ -2202,7 +2237,7 @@ class CoreGaugeUI:
             self.poller.resume()
 
     def _on_delete_event(self, window, event):
-        if self._tray_available and not self._quitting:
+        if self._tray_usable() and not self._quitting:
             self.win.hide()
             self.poller.pause()
             return True
@@ -2223,8 +2258,9 @@ class CoreGaugeUI:
                 pass
 
     def _on_window_state(self, window, event):
-        iconified = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
-        if iconified:
+        hidden = bool(event.new_window_state
+                      & (Gdk.WindowState.ICONIFIED | Gdk.WindowState.WITHDRAWN))
+        if hidden:
             # the light-weight promise: no polling at all while hidden
             self.poller.pause()
         else:

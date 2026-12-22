@@ -25,7 +25,7 @@ python3 gui/pulse_gui.py                          # last PC from Setup,
                                                   # or a local agent, or loopback
 python3 gui/pulse_gui.py --host 192.168.1.100 --port 8770 --token <tok>
 python3 gui/pulse_gui.py --setup                  # open Setup directly
-python3 gui/pulse_gui.py --start-minimized        # start hidden in system tray
+python3 gui/pulse_gui.py --start-minimized        # start hidden in system tray (opens the window if there is no tray)
 ```
 
 - **System tray** — native StatusNotifierItem (SNI) + DBusMenu over D-Bus
@@ -153,6 +153,7 @@ First run prints the LAN URL and writes the token into `config.json`
 | `idleUpdateSeconds` | 60.0 | quiet-mode refresh ceiling |
 | `gpuProcIntervalSeconds` | 2.0 | per-process GPU stats (nvidia-smi compute-apps + pmon) refresh; raise to 5–10 on laptops — these two subprocesses are the dominant recurring wall cost on GPU boxes (~150–300 ms/cycle measured) |
 | `relayEnabled` | true | outbound WSS to the CoreGauge relay (remote access); on by default |
+| `discoveryEnabled` | true | announce this PC on the local network (mDNS) so the phone app lists it by itself |
 | `relayUrl` | `"https://relay.coregauge.app"` | relay base URL (plain `http://` only for loopback testing) |
 
 `PULSE_GPU_PROC=0` in the environment disables the per-process GPU

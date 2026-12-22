@@ -694,7 +694,7 @@ def set_autostart(enabled):
             "Type=Application",
             f"Name={APP_NAME}",
             "Comment=Monitor your CoreGauge PC",
-            f"Exec={sys.executable} {script}",
+            f'Exec="{sys.executable}" "{script}" --start-minimized',
             "Terminal=false",
         ]
         icon = os.path.join(HERE, "icon.png")
@@ -733,27 +733,27 @@ class Poller(threading.Thread):
         self._on_snapshot = on_snapshot
         self._on_error = on_error
         self._get_interval = get_interval
-        self._stop = threading.Event()
+        self._stopped = threading.Event()  # not _stop: Thread uses that name
         self._pause = threading.Event()
         self._force = threading.Event()
         self._next = 0.0
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stopped.is_set():
             if self._pause.is_set():
-                self._stop.wait(0.25)
+                self._stopped.wait(0.25)
                 self._next = 0.0
                 self._force.clear()
                 continue
             target = self._get_target()
             if not target:
-                self._stop.wait(0.25)
+                self._stopped.wait(0.25)
                 self._next = 0.0
                 self._force.clear()
                 continue
             now = time.monotonic()
             if not self._force.is_set() and now < self._next:
-                self._stop.wait(min(0.25, max(0.0, self._next - now)))
+                self._stopped.wait(min(0.25, max(0.0, self._next - now)))
                 continue
             self._force.clear()
             t0 = time.monotonic()
@@ -785,7 +785,7 @@ class Poller(threading.Thread):
         self._force.set()
 
     def stop(self):
-        self._stop.set()
+        self._stopped.set()
         self._force.set()
 
 

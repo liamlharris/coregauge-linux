@@ -208,6 +208,8 @@ fi
 # ---------- firewall check & optional setup ----------
 # systemctl is-active works WITHOUT root; checking existing rules uses sudo -n
 # so we never trigger an unexpected password prompt just to inspect status.
+# firewalld also gets its mdns service, so phones can find this PC by themselves
+# (ufw lets that through by default).
 FW_NAME=""
 FW_CMD_ALL=""
 FW_CMD_LAN=""
@@ -221,8 +223,8 @@ if systemctl is-active --quiet ufw 2>/dev/null; then
     fi
 elif systemctl is-active --quiet firewalld 2>/dev/null; then
     FW_NAME="firewalld"
-    FW_CMD_LAN="sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept' && sudo firewall-cmd --reload"
-    FW_CMD_ALL="sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload"
+    FW_CMD_LAN="sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept' --add-service=mdns && sudo firewall-cmd --reload"
+    FW_CMD_ALL="sudo firewall-cmd --permanent --add-port=${PORT}/tcp --add-service=mdns && sudo firewall-cmd --reload"
     if sudo -n firewall-cmd --query-port="${PORT}/tcp" >/dev/null 2>&1; then
         FW_ALREADY_OPEN=1
     fi
@@ -235,7 +237,7 @@ if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
         if [ "$FW_NAME" = "ufw" ]; then
             sudo ufw allow "${PORT}/tcp"
         else
-            sudo firewall-cmd --permanent --add-port="${PORT}/tcp" && sudo firewall-cmd --reload
+            sudo firewall-cmd --permanent --add-port="${PORT}/tcp" --add-service=mdns && sudo firewall-cmd --reload
         fi
     elif [ -t 0 ]; then
         warn "Firewall detected (${FW_NAME}) — decide who may reach the agent:"
@@ -250,7 +252,7 @@ if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
                 if [ "$FW_NAME" = "ufw" ]; then
                     sudo ufw allow from 192.168.0.0/16 to any port "${PORT}" proto tcp || warn "Failed — run manually: ${FW_CMD_LAN}"
                 else
-                    sudo firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept" && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_LAN}"
+                    sudo firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"192.168.0.0/16\" port port=\"${PORT}\" protocol=\"tcp\" accept" --add-service=mdns && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_LAN}"
                 fi
                 ;;
             2)
@@ -258,7 +260,7 @@ if [ -n "$FW_NAME" ] && [ "$FW_ALREADY_OPEN" -eq 0 ]; then
                 if [ "$FW_NAME" = "ufw" ]; then
                     sudo ufw allow "${PORT}/tcp" || warn "Failed — run manually: ${FW_CMD_ALL}"
                 else
-                    sudo firewall-cmd --permanent --add-port="${PORT}/tcp" && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_ALL}"
+                    sudo firewall-cmd --permanent --add-port="${PORT}/tcp" --add-service=mdns && sudo firewall-cmd --reload || warn "Failed — run manually: ${FW_CMD_ALL}"
                 fi
                 ;;
             *)

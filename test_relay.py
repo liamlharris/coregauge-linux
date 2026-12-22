@@ -19,6 +19,7 @@ class FakeRelay:
     def __init__(self):
         self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
         self.known = True; self.reject_all = False; self.proof = None  # R-5c modes
+        self.early = b""  # bytes sent in the same segment as the 101 response
         self.dt_calls = []
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
@@ -60,7 +61,7 @@ class FakeRelay:
             if h.get("authorization") != "Bearer " + "s" * 64:
                 c.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"); c.close(); return
             acc = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + GUID).encode()).digest()).decode()
-            c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode() + self.early)
             self.sock = c; self.conns += 1
             while True:
                 op, d = A._ws_recv(c, 600)
@@ -165,6 +166,14 @@ try:
     check("reconnect clears premium until the relay re-pushes (no stale state)", "premium" not in health_relay(), health_relay())
     r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
     check("tunnel still serves requests after pushes", r["status"] == 200, r)
+    # The real relay pushes entitlement right behind the 101 response; both can
+    # arrive in one read, and the frame must not be swallowed.
+    ent = json.dumps({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None}).encode()
+    fr.early = bytes([0x81, len(ent)]) + ent
+    fr.drop(); fr.wait_conns(4); time.sleep(0.5); fr.early = b""
+    check("push glued to the 101 is not lost", health_relay().get("premium", {}).get("entitled") is True, health_relay())
+    r = fr.call("GET", "/snapshot?x=\u20ac", {"X-Pulse-Token": TOK})
+    check("unencodable path -> 400 reply, not a silent timeout", r["status"] == 400, r)
     check("stub mode badge", core.plan_label({"premium": {"mode": "stub", "entitled": True}}) == "Free \u00b7 testing"
           and core.plan_label(None) == "Free")
     check("relay pair AUDITed, device token never logged", "AUDIT RELAY-DEVICE-TOKEN deviceTokenId=7" in log_of(tmp) and "d" * 43 not in log_of(tmp))
