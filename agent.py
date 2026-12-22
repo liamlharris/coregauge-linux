@@ -75,7 +75,7 @@ DEFAULT_CONFIG = {
     "historyEnabled": True,        # GET /history recording (PROTOCOL.md)
     "historyRetentionHours": 48,   # clamped 1..168 by NUMERIC_CONFIG
     "checkUpdates": True,
-    "autoUpdate": True,            # check once on startup and auto-apply newer releases
+    "autoUpdate": True,            # check on startup and auto-apply newer releases
     "relayEnabled": True,          # outbound WSS to the relay; on by default — premium
                                    # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
@@ -3363,20 +3363,31 @@ def perform_self_update(current: str = APP_VERSION,
     return ("updated", result)
 
 
+# Waits between startup checks that failed: at boot the agent often starts before
+# the network is up, and a single try left it outdated until the next restart.
+_UPDATE_RETRY_DELAYS = (15.0, 60.0, 300.0, 1800.0, 3600.0)
+
+
 def _startup_update_check(current: str = APP_VERSION,
                           auto_update: bool = True,
-                          on_updated=None):
+                          on_updated=None,
+                          wait=time.sleep):
     if auto_update:
-        status, info = perform_self_update(current=current)
-        if status == "updated":
-            chk = "sha256 verified" if info.get("checksumVerified") else "github tarball"
-            log(f"INFO: auto-updated CoreGauge Linux to v{info['version']} "
-                f"({chk}, files={','.join(info.get('files', []))}) — restarting")
-            if on_updated is not None:
-                on_updated(info)
-        elif status == "error":
-            log(f"update check/apply skipped ({info})")
-        return
+        for delay in (*_UPDATE_RETRY_DELAYS, None):
+            status, info = perform_self_update(current=current)
+            if status == "updated":
+                chk = "sha256 verified" if info.get("checksumVerified") else "github tarball"
+                log(f"INFO: auto-updated CoreGauge Linux to v{info['version']} "
+                    f"({chk}, files={','.join(info.get('files', []))}) — restarting")
+                if on_updated is not None:
+                    on_updated(info)
+            if status != "error":
+                return
+            if delay is None:
+                log(f"update check/apply skipped ({info})")
+                return
+            log(f"update check/apply failed ({info}) — trying again in {delay:.0f} s")
+            wait(delay)
     info = check_for_update(current=current)
     if info:
         log(f"INFO: CoreGauge Linux v{info['version']} available ({info['url']})")

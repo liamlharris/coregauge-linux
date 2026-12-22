@@ -166,6 +166,37 @@ try:
         current="1.1.0", target_dir=tempfile.gettempdir(), api_url=f"{base}/latest", timeout=5.0)
     check("same version is current", status == "current" and payload is None)
 
+    # 7. The startup check retries a failure: at boot the agent often runs before
+    # the network is up, and one skipped check left it outdated until the next boot.
+    real = agent.perform_self_update
+    outcomes, calls, waits, restarted = [], [], [], []
+
+    def scripted(current):
+        calls.append(current)
+        return outcomes[min(len(calls), len(outcomes)) - 1]
+
+    def startup():
+        calls.clear(), waits.clear(), restarted.clear()
+        agent._startup_update_check("1.0.0", True, restarted.append, wait=waits.append)
+
+    offline = ("error", "<urlopen error [Errno -3] Temporary failure in name resolution>")
+    release = {"version": "1.1.0", "tag": "v1.1.0", "files": ["agent.py"], "checksumVerified": True}
+    agent.perform_self_update = scripted
+    try:
+        outcomes[:] = [offline, offline, ("updated", release)]
+        startup()
+        check("no network at boot: retried until the update applies",
+              len(calls) == 3 and restarted == [release] and waits == list(agent._UPDATE_RETRY_DELAYS[:2]))
+        outcomes[:] = [("current", None)]
+        startup()
+        check("up to date: checked once", len(calls) == 1 and not waits and not restarted)
+        outcomes[:] = [offline]
+        startup()
+        check("still failing: gives up after the last delay",
+              len(calls) == len(agent._UPDATE_RETRY_DELAYS) + 1 and not restarted)
+    finally:
+        agent.perform_self_update = real
+
     print(f"test_self_update: {passed} passed")
 finally:
     server.shutdown()
