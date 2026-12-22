@@ -98,6 +98,7 @@ unit)
   run tray_visibility 60 python3 test_tray_visibility.py
   run agent_async 60 python3 test_agent_async.py
   run pair_uri 30 python3 test_pair_uri.py
+  run discovery 60 python3 test_discovery.py
   ;;
 isolated)
   run wire_shapes 300 python3 test_wire_shapes.py

@@ -29,6 +29,7 @@ import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -78,6 +79,7 @@ DEFAULT_CONFIG = {
     "relayEnabled": True,          # outbound WSS to the relay; on by default — premium
                                    # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
+    "discoveryEnabled": True,      # announce on the LAN so the phone app finds this PC
 }
 
 # Numeric config fields: (min, max, cast). Sanitized ONCE at load so no
@@ -95,7 +97,7 @@ NUMERIC_CONFIG = {
     "historyRetentionHours": (1, 168, int),
 }
 BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates",
-               "autoUpdate", "relayEnabled")
+               "autoUpdate", "relayEnabled", "discoveryEnabled")
 
 
 def _sanitize_config(file_cfg: dict) -> dict:
@@ -3380,6 +3382,273 @@ def _startup_update_check(current: str = APP_VERSION,
         log(f"INFO: CoreGauge Linux v{info['version']} available ({info['url']})")
 
 
+# ---- LAN discovery (mDNS / DNS-SD, RFC 6762 + 6763) ------------------------
+# Announces this agent as _coregauge._tcp so the phone app lists it by itself.
+# Hand-rolled because the agent ships without pip dependencies, and kept in this
+# file because that is what installs and self-update replace. It shares UDP 5353
+# with the system's own responder (avahi / Windows DNS client).
+_MDNS_ADDR = ("224.0.0.251", 5353)
+_MDNS_SERVICE = ("_coregauge", "_tcp", "local")
+_MDNS_META = ("_services", "_dns-sd", "_udp", "local")  # "which services exist?"
+_DNS_A, _DNS_PTR, _DNS_TXT, _DNS_SRV, _DNS_ANY = 1, 12, 16, 33, 255
+
+
+def _dns_name(labels) -> bytes:
+    out = b""
+    for label in labels:
+        raw = label.encode("utf-8")[:63].decode("utf-8", "ignore").encode("utf-8")
+        out += bytes([len(raw)]) + raw
+    return out + b"\0"
+
+
+def _dns_read_name(data: bytes, off: int):
+    """(lower-cased labels, offset after the name); follows compression."""
+    labels, end = [], None
+    for _ in range(128):  # bounds pointer loops
+        n = data[off]
+        if n >= 0xC0:
+            end = off + 2 if end is None else end
+            off = ((n & 0x3F) << 8) | data[off + 1]
+        elif n == 0:
+            return tuple(labels), (off + 1 if end is None else end)
+        else:
+            labels.append(data[off + 1:off + 1 + n].decode("utf-8", "replace").lower())
+            off += 1 + n
+    raise ValueError("bad DNS name")
+
+
+def _dns_parse(data: bytes):
+    """(id, is_response, [(name, type, wants_unicast)], [(name, type, srv_target)])."""
+    qid, flags, nq, na, _ns, _ar = struct.unpack_from(">6H", data)
+    off, questions, answers = 12, [], []
+    for _ in range(nq):
+        name, off = _dns_read_name(data, off)
+        qtype, qclass = struct.unpack_from(">2H", data, off)
+        off += 4
+        questions.append((name, qtype, bool(qclass & 0x8000)))
+    for _ in range(na):
+        name, off = _dns_read_name(data, off)
+        rtype, _cls, _ttl, size = struct.unpack_from(">2HIH", data, off)
+        off += 10
+        target = _dns_read_name(data, off + 6)[0] if rtype == _DNS_SRV else None
+        answers.append((name, rtype, target))
+        off += size
+    return qid, bool(flags & 0x8000), questions, answers
+
+
+def _lan_interfaces():
+    """[(IPv4, netmask)] of the interfaces that are up and can multicast."""
+    import fcntl
+    out = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _idx, name in socket.if_nameindex():
+            def ask(code):
+                req = struct.pack("256s", name.encode()[:15])
+                return fcntl.ioctl(s.fileno(), code, req)
+            try:
+                flags = struct.unpack_from("H", ask(0x8913), 16)[0]  # SIOCGIFFLAGS
+                if not flags & 0x1 or flags & 0x8 or not flags & 0x1000:
+                    continue  # down, loopback, or no multicast
+                ip = socket.inet_ntoa(ask(0x8915)[20:24])    # SIOCGIFADDR
+                mask = socket.inet_ntoa(ask(0x891B)[20:24])  # SIOCGIFNETMASK
+            except OSError:
+                continue  # no IPv4 address
+            if mask != "255.255.255.255" and not ip.startswith("169.254."):
+                out.append((ip, mask))
+    return out
+
+
+class Discovery(threading.Thread):
+    """Answers mDNS queries for this agent on every LAN interface.
+
+    One socket per interface, so each network is told the address that works
+    there. Never raises: without discovery the QR code and IP address still do.
+    """
+
+    RESCAN_SECONDS = 10.0   # notice Wi-Fi / cable / address changes
+    PROBE_SECONDS = 0.75    # listen for a same-named PC before announcing
+
+    def __init__(self, name, port, agent_id, bind_host="0.0.0.0", interfaces=None):
+        super().__init__(daemon=True, name="coregauge-discovery")
+        self.instance = name or "CoreGauge"
+        self.port = port
+        self.tag = agent_id.replace("-", "")[:8] or "agent"
+        self.host = (f"coregauge-{self.tag}", "local")  # ours alone: never clashes
+        self._bind_host = bind_host
+        self._interfaces = interfaces or _lan_interfaces
+        self._socks = {}  # (ip, netmask) -> socket
+        self._halt = threading.Event()
+        self._warned = False
+
+    # -- records ----------------------------------------------------------
+    def _service(self):
+        return (self.instance,) + _MDNS_SERVICE
+
+    def _records(self, ip):
+        """[(name, type, unique, ttl, rdata)] as seen from interface `ip`."""
+        svc = self._service()
+        return [
+            (_MDNS_SERVICE, _DNS_PTR, False, 4500, _dns_name(svc)),
+            (_MDNS_META, _DNS_PTR, False, 4500, _dns_name(_MDNS_SERVICE)),
+            (svc, _DNS_SRV, True, 120, struct.pack(">3H", 0, 0, self.port) + _dns_name(self.host)),
+            (svc, _DNS_TXT, True, 4500, b"\0"),
+            (self.host, _DNS_A, True, 120, socket.inet_aton(ip)),
+        ]
+
+    def _packet(self, records, extra=(), qid=0, question=b"", ttl=None):
+        """One response. `question` set = reply to a plain (non-mDNS) resolver,
+        which wants its question echoed, short TTLs and no cache-flush bit."""
+        out = struct.pack(">6H", qid, 0x8400, 1 if question else 0,
+                          len(records), 0, len(extra)) + question
+        for name, rtype, unique, rttl, rdata in list(records) + list(extra):
+            if ttl is not None:
+                rttl = ttl
+            elif question:
+                rttl = min(rttl, 10)
+            cls = 0x8001 if unique and not question else 1
+            out += _dns_name(name) + struct.pack(">2HIH", rtype, cls, rttl, len(rdata)) + rdata
+        return out
+
+    def _answer(self, sock, ip, data, src):
+        qid, is_response, questions, answers = _dns_parse(data)
+        ours = tuple(x.lower() for x in self._service())
+        if is_response:
+            # Another PC with the same name: tell the two apart by agent id.
+            if any(name == ours and rtype == _DNS_SRV and target != self.host
+                   for name, rtype, target in answers):
+                if not self.instance.endswith(f"({self.tag[:4]})"):
+                    if not self._probing:
+                        self._announce(ttl=0)  # withdraw the shared name
+                    self.instance = f"{self.instance[:50]} ({self.tag[:4]})"
+                    if not self._probing:
+                        self._announce()
+            return
+        if self._probing:
+            return
+        records = self._records(ip)
+        hits = [r for r in records
+                if any(name == tuple(x.lower() for x in r[0]) and qtype in (r[1], _DNS_ANY)
+                       for name, qtype, _u in questions)]
+        if not hits:
+            return
+        extra = [r for r in records[2:] if r not in hits] if hits != records[-1:] else []
+        if src[1] != _MDNS_ADDR[1]:
+            name, qtype, _u = questions[0]
+            echo = _dns_name(name) + struct.pack(">2H", qtype, 1)
+            sock.sendto(self._packet(hits, extra, qid, echo), src)
+        elif all(u for _n, _t, u in questions):
+            sock.sendto(self._packet(hits, extra), src)
+        else:
+            sock.sendto(self._packet(hits, extra), _MDNS_ADDR)
+
+    # -- sockets ----------------------------------------------------------
+    def _send_all(self, make):
+        for (ip, _mask), sock in list(self._socks.items()):
+            try:
+                sock.sendto(make(ip), _MDNS_ADDR)
+            except OSError:
+                pass  # interface going away: the next rescan drops it
+
+    def _announce(self, ttl=None):
+        self._send_all(lambda ip: self._packet(self._records(ip), ttl=ttl))
+
+    def _probe(self):
+        q = (struct.pack(">6H", 0, 0, 1, 0, 0, 0) + _dns_name(self._service())
+             + struct.pack(">2H", _DNS_ANY, 1))
+        self._send_all(lambda ip: q)
+
+    @staticmethod
+    def _open(ip):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            if sys.platform.startswith("linux"):
+                sock.setsockopt(socket.IPPROTO_IP, 49, 0)  # IP_MULTICAST_ALL off
+            sock.bind(("", _MDNS_ADDR[1]))
+            me = socket.inet_aton(ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                            socket.inet_aton(_MDNS_ADDR[0]) + me)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, me)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            sock.setblocking(False)
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+    def _rescan(self):
+        """Match sockets to the current interfaces; True when one was added."""
+        try:
+            want = {(ip, mask) for ip, mask in self._interfaces()
+                    if self._bind_host in ("0.0.0.0", "::", "", ip)}
+        except (OSError, ValueError):
+            return False
+        for key in set(self._socks) - want:
+            self._socks.pop(key).close()
+        added = False
+        for key in want - set(self._socks):
+            try:
+                self._socks[key] = self._open(key[0])
+                added = True
+            except OSError as e:
+                if not self._warned:
+                    self._warned = True
+                    log(f"discovery: cannot announce on {key[0]} ({e}) — "
+                        "pair with the QR code or IP address instead")
+        return added
+
+    @staticmethod
+    def _same_lan(src_ip, ip, mask):
+        a, b, m = (int.from_bytes(socket.inet_aton(x), "big") for x in (src_ip, ip, mask))
+        return a & m == b & m
+
+    def run(self):
+        self._probing = False
+        next_scan = announce_at = repeat_at = 0.0
+        while not self._halt.is_set():
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + self.RESCAN_SECONDS
+                if self._rescan():
+                    self._probing, announce_at = True, now + self.PROBE_SECONDS
+                    self._probe()
+            if self._probing and now >= announce_at:
+                self._probing, repeat_at = False, now + 1.0
+                self._announce()
+            if repeat_at and now >= repeat_at:
+                repeat_at = 0.0
+                self._announce()  # RFC 6762 8.3: twice, in case one got lost
+            if not self._socks:
+                self._halt.wait(1.0)
+                continue
+            try:
+                ready = select.select(list(self._socks.values()), [], [], 0.25)[0]
+            except (OSError, ValueError):
+                next_scan = 0.0
+                self._halt.wait(0.25)
+                continue
+            for (ip, mask), sock in list(self._socks.items()):
+                if sock not in ready:
+                    continue
+                try:
+                    data, src = sock.recvfrom(9000)
+                    if self._same_lan(src[0], ip, mask):  # never answer off-link
+                        self._answer(sock, ip, data, src)
+                except (OSError, ValueError, IndexError, struct.error):
+                    continue  # malformed packet, or the interface went away
+        self._announce(ttl=0)  # goodbye: phones drop us at once
+        for sock in self._socks.values():
+            sock.close()
+        self._socks.clear()
+
+    def stop(self):
+        self._halt.set()
+        if self.is_alive():
+            self.join(2)
+
+
 # ---- Relay transport (CONTRACT: Obsidian Vault Shared/CoreGauge-Relay-Contract.md) ----
 # Outbound WSS to the relay; each relay frame {id,method,path,headers,body} is
 # replayed against THIS agent's own HTTP server over loopback, so X-Pulse-Token
@@ -3919,12 +4188,18 @@ def main(argv=None):
         relay = RelayClient(config, agent_id)
         server.relay = relay  # /health advertises relay state via this
         relay.start()
+    discovery = None
+    if config.get("discoveryEnabled"):
+        discovery = Discovery(socket.gethostname(), int(config["port"]), agent_id, bind_host)
+        discovery.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log("shutting down")
         if relay:
             relay.stop()
+        if discovery:
+            discovery.stop()
         recorder.stop()
         server.shutdown()
     if updated.is_set():
@@ -3981,7 +4256,7 @@ def firewall_hint(port: int):
     for name, unit, hint in (
         ("ufw", "ufw", "sudo ufw allow %d/tcp" % port),
         ("firewalld", "firewalld",
-         "sudo firewall-cmd --permanent --add-port=%d/tcp"
+         "sudo firewall-cmd --permanent --add-port=%d/tcp --add-service=mdns"
          " && sudo firewall-cmd --reload" % port),
     ):
         try:

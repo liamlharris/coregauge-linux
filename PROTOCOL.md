@@ -375,6 +375,16 @@ the relay (`POST /agent/device-tokens`, agent-authed, same as `--relay-pair`).
 - AUDIT-logged as `AUDIT RELAY-DEVICE-TOKEN deviceTokenId=<id> from <ip>`;
   the token itself is never logged.
 
+## LAN discovery (mDNS)
+Optional (`discoveryEnabled`, default on). The agent answers DNS-SD queries for
+`_coregauge._tcp.local` on UDP 5353 of every LAN interface: PTR to
+`<PC name>._coregauge._tcp.local`, SRV with the HTTP port, an empty TXT, and A
+with that interface's own address. The SRV host is `coregauge-<agentId prefix>.local`,
+so it never clashes with the system's own `.local` name. If two PCs share a name, the id prefix is added:
+`PC (3f2b)`. Only senders on the same subnet are answered. Nothing beyond the
+name, address and port is announced; the token is still needed for every
+endpoint except `/health`. Pinned by `test_discovery.py`.
+
 ## Relay transport
 
 Optional (`relayEnabled`, default on). Transport only — the v1 wire schema is
