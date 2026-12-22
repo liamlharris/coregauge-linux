@@ -126,6 +126,22 @@ anything when no client is connected (see below).
 ./install.sh --uninstall  # remove service (config/logs kept)
 ```
 
+### Updates
+
+The agent and the desktop app are one install and update together from
+[GitHub releases](https://github.com/liamlharris/coregauge-linux/releases).
+Each checks when it starts and then daily, verifies the release's SHA-256
+checksum, and replaces only the program files: `config.json`, pairing and
+history stay as they are.
+
+- The agent restarts itself on the new version.
+- A desktop app that is hidden in the tray relaunches by itself. An open
+  window shows **Relaunch to update** instead.
+- To be asked first, set `autoUpdate` to `false` in `config.json`. The desktop
+  app then shows an **Update** button that installs the release.
+- A git checkout is different: its `gui/` is never overwritten, so update it
+  with `git pull`.
+
 Manual run instead:
 
 ```bash
@@ -152,6 +168,8 @@ First run prints the LAN URL and writes the token into `config.json`
 | `liveWindowSeconds` | 10.0 | client-active window → 1 Hz mode |
 | `idleUpdateSeconds` | 60.0 | quiet-mode refresh ceiling |
 | `gpuProcIntervalSeconds` | 2.0 | per-process GPU stats (nvidia-smi compute-apps + pmon) refresh; raise to 5–10 on laptops — these two subprocesses are the dominant recurring wall cost on GPU boxes (~150–300 ms/cycle measured) |
+| `checkUpdates` | true | look for new releases (agent and desktop app); `PULSE_NO_UPDATE_CHECK=1` also turns it off |
+| `autoUpdate` | true | install them automatically; `PULSE_NO_AUTO_UPDATE=1` also turns it off |
 | `relayEnabled` | true | outbound WSS to the CoreGauge relay (remote access); on by default |
 | `discoveryEnabled` | true | announce this PC on the local network (mDNS) so the phone app lists it by itself |
 | `relayUrl` | `"https://relay.coregauge.app"` | relay base URL (plain `http://` only for loopback testing) |
@@ -194,6 +212,8 @@ token): the agent falls back to in-memory defaults and logs it.
 python3 test_config_sanitize.py    # config hardening (unit)
 python3 test_log_rotation.py       # log rotation semantics (unit)
 python3 test_sampler_period.py     # period discipline (unit)
+python3 test_self_update.py        # agent + desktop app update (unit)
+python3 test_gui_update.py         # desktop app updates its installed copy (unit)
 python3 test_wire_shapes.py        # exact wire schema, isolated instance
 python3 test_kill_edge.py          # kill guard edges, isolated instance
 python3 test_kill_race.py          # concurrent-kill races, isolated

@@ -166,6 +166,161 @@ try:
         current="1.1.0", target_dir=tempfile.gettempdir(), api_url=f"{base}/latest", timeout=5.0)
     check("same version is current", status == "current" and payload is None)
 
+    # 7. The startup check retries a failure: at boot the agent often runs before
+    # the network is up, and one skipped check left it outdated until the next boot.
+    real = agent.perform_self_update
+    outcomes, calls, waits, restarted = [], [], [], []
+
+    def scripted(current):
+        calls.append(current)
+        return outcomes[min(len(calls), len(outcomes)) - 1]
+
+    def startup():
+        calls.clear(), waits.clear(), restarted.clear()
+        agent._startup_update_check("1.0.0", True, restarted.append, wait=waits.append)
+
+    offline = ("error", "<urlopen error [Errno -3] Temporary failure in name resolution>")
+    release = {"version": "1.1.0", "tag": "v1.1.0", "files": ["agent.py"], "checksumVerified": True}
+    agent.perform_self_update = scripted
+    try:
+        outcomes[:] = [offline, offline, ("updated", release)]
+        startup()
+        check("no network at boot: retried until the update applies",
+              len(calls) == 3 and restarted == [release] and waits == list(agent._UPDATE_RETRY_DELAYS[:2]))
+        outcomes[:] = [("current", None)]
+        startup()
+        check("up to date: checked once", len(calls) == 1 and not waits and not restarted)
+        outcomes[:] = [offline]
+        startup()
+        check("still failing: gives up after the last delay",
+              len(calls) == len(agent._UPDATE_RETRY_DELAYS) + 1 and not restarted)
+    finally:
+        agent.perform_self_update = real
+
+    # 8. The desktop app installed next to the agent is part of the same update
+    def install(tmp, agent_ver, gui_ver=None):
+        with open(os.path.join(tmp, "agent.py"), "w", encoding="utf-8") as f:
+            f.write(f'APP_VERSION = "{agent_ver}"\n')
+        if gui_ver:
+            os.mkdir(os.path.join(tmp, "gui"))
+            with open(os.path.join(tmp, "gui", "pulse_core.py"), "w", encoding="utf-8") as f:
+                f.write(f'VERSION = "{gui_ver}"\n')
+
+    def serve(files):
+        tar = make_tar(files)
+        _State.routes["/dl/v1.1.0.tar.gz"] = ("application/gzip", tar)
+        _State.routes["/dl/SHA256SUMS"] = ("text/plain", (
+            f"{hashlib.sha256(tar).hexdigest()}  coregauge-linux-v1.1.0.tar.gz\n").encode("utf-8"))
+
+    def update(tmp, current):
+        return agent.perform_self_update(
+            current=current, target_dir=tmp, api_url=f"{base}/latest", timeout=5.0)
+
+    def read(tmp, *rel):
+        with open(os.path.join(tmp, *rel), encoding="utf-8") as f:
+            return f.read()
+
+    _State.routes["/latest"] = ("application/json", json.dumps({
+        "tag_name": "v1.1.0", "draft": False, "prerelease": False,
+        "assets": [{"name": "coregauge-linux-v1.1.0.tar.gz",
+                    "browser_download_url": f"{base}/dl/v1.1.0.tar.gz"},
+                   {"name": "SHA256SUMS", "browser_download_url": f"{base}/dl/SHA256SUMS"}],
+    }).encode("utf-8"))
+    release_files = {
+        "agent.py": new_agent, "theme.json": "{}\n",
+        "gui/pulse_core.py": 'VERSION = "1.1.0"\n', "gui/new_module.py": "x = 1\n",
+        "gui/icon.png": b"\x89PNG", "gui/notes.txt": "no\n", "gui/sub/deep.py": "no = 1\n",
+        "test_x.py": "no = 1\n"}
+    serve(release_files)
+    with tempfile.TemporaryDirectory() as tmp:
+        install(tmp, "1.0.0", "1.0.0")
+        status, info = update(tmp, "1.0.0")
+        check("agent and desktop app updated together",
+              status == "updated" and read(tmp, "agent.py") == new_agent
+              and read(tmp, "gui", "pulse_core.py") == 'VERSION = "1.1.0"\n')
+        check("only the app's own files are installed",
+              sorted(os.listdir(os.path.join(tmp, "gui"))) == ["icon.png", "new_module.py", "pulse_core.py"]
+              and sorted(os.listdir(tmp)) == ["agent.py", "gui", "theme.json"])
+        check("version files are written last, so an interrupted update is redone",
+              info["files"][-2:] == ["agent.py", "gui/pulse_core.py"])
+        check("nothing left to do", update(tmp, "1.1.0") == ("current", None))
+    with tempfile.TemporaryDirectory() as tmp:
+        # Agents up to 1.2.0 replace only their own files, so the first start
+        # after such an update finds the desktop app one release behind.
+        install(tmp, "1.1.0-mine", "1.0.0")
+        status, info = update(tmp, "1.1.0")
+        check("a desktop app left behind catches up, agent untouched",
+              status == "updated" and read(tmp, "gui", "pulse_core.py") == 'VERSION = "1.1.0"\n'
+              and "1.1.0-mine" in read(tmp, "agent.py"))
+    with tempfile.TemporaryDirectory() as tmp:
+        install(tmp, "1.0.0")
+        update(tmp, "1.0.0")
+        check("no desktop app here: none is added", sorted(os.listdir(tmp)) == ["agent.py", "theme.json"])
+    with tempfile.TemporaryDirectory() as tmp:
+        install(tmp, "1.0.0", "1.0.0")
+        os.mkdir(os.path.join(tmp, ".git"))
+        update(tmp, "1.0.0")
+        check("a git checkout keeps its gui files", read(tmp, "gui", "pulse_core.py") == 'VERSION = "1.0.0"\n')
+    serve({**release_files, "gui/pulse_ui.py": "def broken(:\n"})
+    with tempfile.TemporaryDirectory() as tmp:
+        install(tmp, "1.0.0", "1.0.0")
+        status, err = update(tmp, "1.0.0")
+        check("syntax error in the desktop app: nothing is replaced",
+              status == "error" and "syntax" in err and "1.0.0" in read(tmp, "agent.py")
+              and "1.0.0" in read(tmp, "gui", "pulse_core.py"))
+
+    # 9. The agent restarts only for a newer agent.py, and looks again every day
+    real_here = agent.HERE
+    with tempfile.TemporaryDirectory() as tmp:
+        agent.HERE = tmp
+        agent.perform_self_update = lambda current: ("updated", release)
+        try:
+            for on_disk, restarts in (("1.1.0", 1), ("1.0.0", 0)):
+                with open(os.path.join(tmp, "agent.py"), "w", encoding="utf-8") as f:
+                    f.write(f'APP_VERSION = "{on_disk}"\n')
+                restarted.clear()
+                agent._startup_update_check("1.0.0", True, restarted.append, wait=waits.append)
+                check(f"agent.py {on_disk} on disk: {restarts} restart(s) of 1.0.0", len(restarted) == restarts)
+        finally:
+            agent.HERE, agent.perform_self_update = real_here, real
+
+    class Stop(Exception):
+        pass
+
+    waits.clear(), calls.clear()
+
+    def day(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            raise Stop
+
+    outcomes[:] = [("current", None)]
+    agent.perform_self_update = scripted
+    try:
+        agent._update_loop(True, restarted.append, wait=day)
+    except Stop:
+        pass
+    finally:
+        agent.perform_self_update = real
+    check("checked again every day", len(calls) == 3 and waits == [24 * 3600] * 3)
+
+    # 10. Update settings
+    for env, cfg, want in (({}, {}, (True, True)),
+                           ({}, {"autoUpdate": False}, (True, False)),
+                           ({}, {"checkUpdates": False}, (False, False)),
+                           ({"PULSE_NO_AUTO_UPDATE": "1"}, {}, (True, False)),
+                           ({"PULSE_NO_UPDATE_CHECK": "1"}, {}, (False, False)),
+                           ({"PULSE_NO_UPDATE_CHECK": "0"}, {}, (True, True))):
+        saved = {k: os.environ.pop(k, None) for k in ("PULSE_NO_AUTO_UPDATE", "PULSE_NO_UPDATE_CHECK")}
+        os.environ.update(env)
+        try:
+            check(f"update_policy {env} {cfg}", agent.update_policy(cfg) == want)
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+
     print(f"test_self_update: {passed} passed")
 finally:
     server.shutdown()
