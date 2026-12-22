@@ -8,7 +8,7 @@
 #   ./install.sh --no-service     copy files + launcher only; never touch systemd
 #
 # What it does:
-#   1. copies agent.py + supervise_agent.py to ~/.local/share/pulse-agent
+#   1. copies agent.py + supervise_agent.py + theme.json to ~/.local/share/pulse-agent
 #      (override with PULSE_INSTALL_DIR=/opt/coregauge-agent etc.)
 #   2. creates config.json there on first run (fresh random token; the file
 #      is NEVER overwritten on update, so your token survives)
@@ -107,7 +107,7 @@ fi
 # ---------- install ----------
 say "Installing to $DEST"
 mkdir -p "$DEST"
-install -m 0644 "$SRC/agent.py" "$SRC/supervise_agent.py" "$DEST/"
+install -m 0644 "$SRC/agent.py" "$SRC/supervise_agent.py" "$SRC/theme.json" "$DEST/"
 [ -f "$SRC/README.md" ] && install -m 0644 "$SRC/README.md" "$DEST/" || true
 
 if [ ! -f "$DEST/config.json" ]; then

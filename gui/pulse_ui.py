@@ -340,6 +340,7 @@ class MiniBar(Gtk.DrawingArea):
 
 # ------------------------------------------------------------------- UI ----
 TRAY_WAIT_SECONDS = 15  # --start-minimized: how long to wait for a tray
+UPDATE_TICK_SECONDS = 900  # how often to see if an update is due or installed
 
 
 class CoreGaugeUI:
@@ -377,7 +378,8 @@ class CoreGaugeUI:
         self._proc_key = None
         self._css_provider = None
         self._set = {}               # settings-dialog field refs
-        self._update_info = None
+        self._update = ("current", None)  # last core.update_app() result
+        self.restart_argv = None     # set to start again after the main loop
         self._update_status_lbl = None
         self._update_check_btn = None
         self._tray = None
@@ -438,10 +440,8 @@ class CoreGaugeUI:
             self.state = "connecting"
             self._set_conn("connecting")
             self.poller.poll_now()
-        if (core.is_update_check_due(self.cfg)
-                and os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower()
-                in ("", "0", "false", "no")):
-            self._start_update_check(manual=False)
+        self._update_tick()
+        GLib.timeout_add_seconds(UPDATE_TICK_SECONDS, self._update_tick)
         if (getattr(self.args, "start_minimized", False)
                 and not getattr(self.args, "no_tray", False)):
             self.win.hide()
@@ -513,7 +513,7 @@ class CoreGaugeUI:
         self.update_btn = Gtk.Button(label="")
         self.update_btn.get_style_context().add_class("btn")
         self.update_btn.get_style_context().add_class("btn-accent")
-        self.update_btn.connect("clicked", self._on_open_update)
+        self.update_btn.connect("clicked", self._on_update_clicked)
         self.update_btn.set_no_show_all(True)
         self.update_btn.hide()
         header.pack_start(self.update_btn, False, False, 0)
@@ -1686,11 +1686,8 @@ class CoreGaugeUI:
         self._update_check_btn = check_btn
         self._update_status_lbl = self._label("", "caption")
         self._update_status_lbl.set_line_wrap(True)
-        if self._update_info:
-            _set_colored_text(
-                self._update_status_lbl,
-                f"Update available: v{self._update_info['version']}",
-                self.theme.color(self.scheme, "success"))
+        if self._update[0] in ("ready", "available"):
+            self._show_update_status(*self._update)
         card.pack_start(self._update_status_lbl, False, False, 0)
 
         note = self._label(
@@ -1813,49 +1810,83 @@ class CoreGaugeUI:
         col = self.theme.color(self.scheme, "danger" if failed else "success")
         _set_colored_text(self._test_result, text, col)
 
-    def _start_update_check(self, manual=False):
+    def _update_tick(self):
+        """At launch and every UPDATE_TICK_SECONDS. A failed check is still due,
+        so it is tried again on the next tick."""
+        version = core.installed_update()
+        if version:
+            self._set_update("ready", version)
+        elif core.is_update_check_due(self.cfg) and core.update_checks_enabled():
+            self._start_update_check()
+        return True
+
+    def _start_update_check(self, manual=False, install=None):
         if manual and self._update_check_btn is not None:
             self._update_check_btn.set_sensitive(False)
         if manual and self._update_status_lbl is not None:
             self._update_status_lbl.set_text("Checking for updates\u2026")
 
         def worker():
-            status, payload = core.check_for_update_status()
-            GLib.idle_add(self._on_update_checked, status, payload, manual)
+            state, payload = core.update_app(install=install)
+            GLib.idle_add(self._on_update_checked, state, payload, manual, install)
 
         threading.Thread(target=worker, daemon=True,
                          name="coregauge-gui-update-check").start()
 
-    def _on_update_checked(self, status, payload, manual=False):
-        if status in ("update", "current"):
+    def _on_update_checked(self, state, payload, manual=False, install=None):
+        if state != "error":
             core.record_update_check(self.cfg)
-        if status == "update" and isinstance(payload, dict):
-            self._update_info = payload
-            self.update_btn.set_label(f"Update v{payload['version']}")
-            self.update_btn.show()
-        if self._dlg is not None:
-            if self._update_check_btn is not None:
-                self._update_check_btn.set_sensitive(True)
-            if manual and self._update_status_lbl is not None:
-                if status == "update" and isinstance(payload, dict):
-                    _set_colored_text(
-                        self._update_status_lbl,
-                        f"Update available: v{payload['version']}",
-                        self.theme.color(self.scheme, "success"))
-                elif status == "current":
-                    _set_colored_text(
-                        self._update_status_lbl,
-                        f"Up to date (v{core.VERSION}).",
-                        self.theme.color(self.scheme, "success"))
-                else:
-                    _set_colored_text(
-                        self._update_status_lbl,
-                        "Could not check for updates.",
-                        self.theme.color(self.scheme, "warning"))
+        if state in ("ready", "available"):
+            self._set_update(state, payload)
+        if install:
+            self.update_btn.set_sensitive(True)
+            if state != "ready":  # could not install it here: offer the download
+                self._set_update(*self._update)
+                self._open_release_page()
+        if self._update_check_btn is not None:
+            self._update_check_btn.set_sensitive(True)
+        if manual and self._update_status_lbl is not None:
+            self._show_update_status(state, payload)
         return False
 
-    def _on_open_update(self, _btn=None):
-        raw = (self._update_info or {}).get("url")
+    def _set_update(self, state, payload):
+        self._update = (state, payload)
+        self.update_btn.set_label("Relaunch to update" if state == "ready"
+                                  else f"Update v{payload['version']}")
+        self.update_btn.show()
+        # Nobody is looking at the tray copy, so it can switch over by itself.
+        # An open window waits for the button.
+        if (state == "ready" and not self.win.get_visible() and not self._pend
+                and not any(isinstance(w, Gtk.Dialog) and w.get_visible()
+                            for w in Gtk.Window.list_toplevels())):
+            self._restart_app()
+
+    def _show_update_status(self, state, payload):
+        color = "success"
+        if state == "ready":
+            text = f"v{payload} is installed. Press Done, then Relaunch to update."
+        elif state == "available":
+            text = f"Update available: v{payload['version']}"
+        elif state == "current":
+            text = f"Up to date (v{core.VERSION})."
+        else:
+            text, color = "Could not check for updates.", "warning"
+        _set_colored_text(self._update_status_lbl, text,
+                          self.theme.color(self.scheme, color))
+
+    def _on_update_clicked(self, _btn=None):
+        if self._update[0] == "ready":
+            self._restart_app()
+        elif core.can_install_update():
+            self.update_btn.set_label("Updating\u2026")
+            self.update_btn.set_sensitive(False)
+            self._start_update_check(install=True)
+        else:
+            self._open_release_page()
+
+    def _open_release_page(self):
+        info = self._update[1]
+        raw = info.get("url") if isinstance(info, dict) else None
         safe_url = core.validated_release_url(raw)
         try:
             Gio.AppInfo.launch_default_for_uri(safe_url, None)
@@ -1864,6 +1895,11 @@ class CoreGaugeUI:
                 webbrowser.open(safe_url)
             except Exception:
                 pass
+
+    def _restart_app(self):
+        """Quit, then let run() start the version that is on disk now."""
+        self.restart_argv = restart_argv(sys.argv[1:], hidden=not self.win.get_visible())
+        self._quit_app()
 
     def _test_connection(self, host_e, port_e, tok_e):
         host = host_e.get_text().strip()
@@ -2317,8 +2353,17 @@ def _set_colored_text(label, text, color_hex):
     label.set_markup(f'<span foreground="{color_hex}">{esc}</span>')
 
 
+def restart_argv(args, hidden):
+    """Command line that starts this app again the way it is now."""
+    keep = [a for a in args if a not in ("--setup", "--start-minimized")]
+    return [sys.executable, os.path.join(core.HERE, "pulse_gui.py"), *keep,
+            *(["--start-minimized"] if hidden else [])]
+
+
 def run(args):
     theme = core.Theme.load()
-    CoreGaugeUI(args, theme)
+    ui = CoreGaugeUI(args, theme)
     Gtk.main()
+    if ui.restart_argv:
+        os.execv(ui.restart_argv[0], ui.restart_argv)
     return 0

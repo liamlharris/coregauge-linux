@@ -55,7 +55,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "agent.log")
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "liamlharris/coregauge-linux"
 
 DEFAULT_CONFIG = {
@@ -75,7 +75,7 @@ DEFAULT_CONFIG = {
     "historyEnabled": True,        # GET /history recording (PROTOCOL.md)
     "historyRetentionHours": 48,   # clamped 1..168 by NUMERIC_CONFIG
     "checkUpdates": True,
-    "autoUpdate": True,            # check on startup and auto-apply newer releases
+    "autoUpdate": True,            # check on startup and daily, auto-apply newer releases
     "relayEnabled": True,          # outbound WSS to the relay; on by default — premium
                                    # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
@@ -3069,6 +3069,10 @@ _ALLOWED_UPDATE_HOSTS = (
 )
 _MAX_UPDATE_BYTES = 20 * 1024 * 1024  # 20 MB cap on release tarball
 _SELF_UPDATE_FILES = ("agent.py", "supervise_agent.py", "README.md", "PROTOCOL.md", "theme.json")
+_GUI_UPDATE_RE = re.compile(r"gui/(?:[A-Za-z0-9_]+\.py|icon\.png)")
+# These two declare the installed versions. They are replaced last, so an update
+# that was cut short still looks outdated and the next check redoes it.
+_VERSION_FILES = ("agent.py", "gui/pulse_core.py")
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -3220,8 +3224,35 @@ def _parse_sha256sums(text: str, asset_name: str):
     return None
 
 
+def _declared_version(path: str, name: str):
+    """The version a Python file on disk assigns to *name*, or None."""
+    m = re.search(rf'^{name} = "([^"]+)"', _read_file(path) or "", re.M)
+    return m.group(1) if m else None
+
+
+def desktop_app_version(target_dir: str = HERE):
+    """Version of the desktop app installed next to the agent.
+
+    None when there is none, or when the folder is a git checkout: its gui/ may
+    hold uncommitted work, and `git pull` is how it updates.
+    """
+    gui_dir = os.path.realpath(os.path.join(target_dir, "gui"))
+    if not os.path.isdir(gui_dir) or os.path.exists(os.path.join(os.path.dirname(gui_dir), ".git")):
+        return None
+    return _declared_version(os.path.join(gui_dir, "pulse_core.py"), "VERSION") or "0"
+
+
+def _update_file_name(parts):
+    """Install path of an archive member the update may replace, else None."""
+    # Either at the archive root or below a single top-level directory (GitHub tarballs)
+    for name in ("/".join(parts), "/".join(parts[1:])):
+        if name in _SELF_UPDATE_FILES or _GUI_UPDATE_RE.fullmatch(name):
+            return name
+    return None
+
+
 def _extract_update_files(tar_bytes: bytes, staging_dir: str) -> dict:
-    """Safely extract allowed agent files from *tar_bytes* into *staging_dir*.
+    """Safely extract allowed agent and desktop app files from *tar_bytes* into *staging_dir*.
 
     Rejects path traversal, absolute paths, symlinks, hardlinks, and special
     files. Never touches config.json, logs, or history data.
@@ -3229,7 +3260,6 @@ def _extract_update_files(tar_bytes: bytes, staging_dir: str) -> dict:
     import io
     import tarfile
 
-    allowed = set(_SELF_UPDATE_FILES)
     found = {}
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
         for member in tf.getmembers():
@@ -3242,14 +3272,8 @@ def _extract_update_files(tar_bytes: bytes, staging_dir: str) -> dict:
             parts = [p for p in raw_name.split("/") if p and p != "."]
             if any(p == ".." for p in parts):
                 raise ValueError(f"unsafe path traversal in update archive: {raw_name}")
-            # Allow either root-level files or a single top-level directory (GitHub tarballs)
-            if len(parts) == 1:
-                rel_name = parts[0]
-            elif len(parts) == 2:
-                rel_name = parts[1]
-            else:
-                continue
-            if rel_name not in allowed:
+            rel_name = _update_file_name(parts)
+            if rel_name is None:
                 continue
             if member.size > 5 * 1024 * 1024:
                 raise ValueError(f"unexpectedly large file in archive: {rel_name}")
@@ -3257,6 +3281,7 @@ def _extract_update_files(tar_bytes: bytes, staging_dir: str) -> dict:
             if fobj is None:
                 continue
             dst = os.path.join(staging_dir, rel_name)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "wb") as out:
                 out.write(fobj.read())
             found[rel_name] = dst
@@ -3270,6 +3295,10 @@ def perform_self_update(current: str = APP_VERSION,
                         api_url=None):
     """Check GitHub Releases once and safely apply a newer release in-place.
 
+    Covers the agent (*current* is its version) and the desktop app installed in
+    target_dir/gui. Each is replaced only if the release is newer than it is, so
+    a desktop app that fell behind the agent catches up on its own.
+
     Returns:
       ("updated", {"version", "tag", "url", "files", "checksumVerified"})
       ("current", None)
@@ -3280,8 +3309,10 @@ def perform_self_update(current: str = APP_VERSION,
     import py_compile
     import tempfile
 
+    gui_version = desktop_app_version(target_dir)
+    oldest = gui_version if is_newer_version(gui_version, current) else current
     status, info, data = _fetch_release_raw(
-        current=current, repo=repo, timeout=min(timeout, 10.0), api_url=api_url)
+        current=oldest, repo=repo, timeout=min(timeout, 10.0), api_url=api_url)
     if status != "update":
         return (status, info)
 
@@ -3328,9 +3359,14 @@ def perform_self_update(current: str = APP_VERSION,
             return ("error", f"archive rejected: {exc}")
         if "agent.py" not in extracted:
             return ("error", "release archive missing agent.py")
+        extracted = {
+            name: path for name, path in extracted.items()
+            if is_newer_version(gui_version if name.startswith("gui/") else current, info["tag"])}
+        if not extracted:
+            return ("current", None)
         # Syntax-check Python files before touching the live install
-        for py_name in ("agent.py", "supervise_agent.py"):
-            if py_name in extracted:
+        for py_name in extracted:
+            if py_name.endswith(".py"):
                 try:
                     py_compile.compile(extracted[py_name], doraise=True)
                 except Exception as exc:
@@ -3339,9 +3375,11 @@ def perform_self_update(current: str = APP_VERSION,
         # Atomically replace each file in target_dir (never touches config/data)
         updated_files = []
         try:
-            for name, src_path in sorted(extracted.items()):
+            for name, src_path in sorted(
+                    extracted.items(), key=lambda item: (item[0] in _VERSION_FILES, item[0])):
                 dst_path = os.path.join(target_dir, name)
-                fd, tmp_path = tempfile.mkstemp(prefix=f".{name}.upd-", dir=target_dir)
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=f".{os.path.basename(name)}.upd-", dir=os.path.dirname(dst_path))
                 try:
                     with os.fdopen(fd, "wb") as dst_f, open(src_path, "rb") as src_f:
                         dst_f.write(src_f.read())
@@ -3377,9 +3415,14 @@ def _startup_update_check(current: str = APP_VERSION,
             status, info = perform_self_update(current=current)
             if status == "updated":
                 chk = "sha256 verified" if info.get("checksumVerified") else "github tarball"
+                # A new desktop app alone needs no agent restart, and neither does a
+                # release that forgot to raise APP_VERSION (that would never end).
+                restart = is_newer_version(
+                    current, _declared_version(os.path.join(HERE, "agent.py"), "APP_VERSION"))
                 log(f"INFO: auto-updated CoreGauge Linux to v{info['version']} "
-                    f"({chk}, files={','.join(info.get('files', []))}) — restarting")
-                if on_updated is not None:
+                    f"({chk}, files={','.join(info.get('files', []))})"
+                    + (" — restarting" if restart else ""))
+                if restart and on_updated is not None:
                     on_updated(info)
             if status != "error":
                 return
@@ -3391,6 +3434,25 @@ def _startup_update_check(current: str = APP_VERSION,
     info = check_for_update(current=current)
     if info:
         log(f"INFO: CoreGauge Linux v{info['version']} available ({info['url']})")
+
+
+UPDATE_CHECK_PERIOD = 24 * 3600.0
+
+
+def _update_loop(auto_update: bool, on_updated, wait=time.sleep):
+    """Check at startup, then daily: a PC that is never restarted updates too."""
+    while True:
+        _startup_update_check(APP_VERSION, auto_update, on_updated)
+        wait(UPDATE_CHECK_PERIOD)
+
+
+def update_policy(config: dict):
+    """(check for updates, install them automatically) from config.json and the
+    environment. The desktop app follows the same settings."""
+    def flag_set(name):
+        return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no")
+    check = config.get("checkUpdates", True) and not flag_set("PULSE_NO_UPDATE_CHECK")
+    return check, check and config.get("autoUpdate", True) and not flag_set("PULSE_NO_AUTO_UPDATE")
 
 
 # ---- LAN discovery (mDNS / DNS-SD, RFC 6762 + 6763) ------------------------
@@ -4114,12 +4176,7 @@ def main(argv=None):
     server.sampler = sampler
     sampler.start()
 
-    update_flag = os.environ.get("PULSE_NO_UPDATE_CHECK", "").strip().lower()
-    no_auto_flag = os.environ.get("PULSE_NO_AUTO_UPDATE", "").strip().lower()
-    want_check = (config.get("checkUpdates", True)
-                  and update_flag in ("", "0", "false", "no"))
-    want_auto = (config.get("autoUpdate", True)
-                 and no_auto_flag in ("", "0", "false", "no"))
+    want_check, want_auto = update_policy(config)
 
     updated = threading.Event()
 
@@ -4138,8 +4195,8 @@ def main(argv=None):
 
     if want_check:
         threading.Thread(
-            target=_startup_update_check,
-            args=(APP_VERSION, want_auto, _restart_after_update),
+            target=_update_loop,
+            args=(want_auto, _restart_after_update),
             daemon=True,
             name="coregauge-update-check",
         ).start()

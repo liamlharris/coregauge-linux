@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 APP_NAME = "CoreGauge"
 APP_ID = "coregauge"
 LEGACY_APP_ID = "pulse-gui"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PROTOCOL_VERSION = 1
 UPDATE_CHECK_INTERVAL = 24 * 3600
 
@@ -656,6 +656,59 @@ def check_for_update_status(current=VERSION, timeout=5.0, api_url=None):
             current=current, timeout=timeout, api_url=api_url)
     info = check_for_update(current=current, timeout=timeout, api_url=api_url)
     return ("update", info) if info else ("current", None)
+
+
+def _update_policy(agent):
+    """(check, install automatically): the agent's settings cover this app too."""
+    try:
+        with open(os.path.join(REPO_ROOT, "config.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        cfg = {}
+    return agent.update_policy(agent._sanitize_config(cfg) if isinstance(cfg, dict) else {})
+
+
+def update_checks_enabled():
+    agent = _import_agent()
+    return agent is not None and _update_policy(agent)[0]
+
+
+def can_install_update():
+    """False in a git checkout: `git pull` updates that one."""
+    agent = _import_agent()
+    return agent is not None and agent.desktop_app_version(REPO_ROOT) is not None
+
+
+def installed_update():
+    """The version on disk if it is newer than the one running, else None.
+    The agent updates the same folder, so this can change at any time."""
+    agent = _import_agent()
+    if agent is None:
+        return None
+    version = agent.desktop_app_version(REPO_ROOT)
+    return version if agent.is_newer_version(VERSION, version) else None
+
+
+def update_app(install=None):
+    """Check for a newer release and install it (blocking: run it on a thread).
+
+    install=True installs even when automatic updates are off. Returns
+      ("ready", version)    installed; it starts with the next launch
+      ("available", info)   newer release, not installed
+      ("current", None) or ("error", message)
+    """
+    agent = _import_agent()
+    if agent is None:
+        return ("error", "agent module unavailable")
+    if not installed_update() and can_install_update() and (install or _update_policy(agent)[1]):
+        agent_version = agent._declared_version(
+            os.path.join(REPO_ROOT, "agent.py"), "APP_VERSION")
+        agent.perform_self_update(current=agent_version or "0", target_dir=REPO_ROOT)
+    ready = installed_update()
+    if ready:
+        return ("ready", ready)
+    status, payload = check_for_update_status()
+    return ("available" if status == "update" else status, payload)
 
 
 def firewall_status(port=DEFAULT_CONFIG["port"]):
