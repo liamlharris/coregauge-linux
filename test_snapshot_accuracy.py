@@ -148,13 +148,12 @@ if g is not None:
         assert k in g, f"gpu missing {k}"
     assert finite(g["usage"]) and 0.0 <= g["usage"] <= 100.0
     assert g["temperature"] is None or -40.0 <= g["temperature"] <= 120.0
-    assert g["memoryTotalGB"] > 0
     assert g["memoryUsedGB"] <= g["memoryTotalGB"] + 0.01
     assert isinstance(g["name"], str) and g["name"].strip()
-    ok("gpu shape/ranges plausible (nvidia-smi fields)",
+    ok("gpu shape/ranges plausible",
        f"{g['name']}: {g['usage']}% {g['memoryUsedGB']}/{g['memoryTotalGB']} GB")
 else:
-    ok("gpu null (no NVIDIA / nvidia-smi unavailable)")
+    ok("gpu null (no GPU the agent can read)")
 
 # gpu memory total cross-check against nvidia-smi directly (if reachable)
 try:

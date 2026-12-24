@@ -12,7 +12,7 @@ it just works.
 
 **Zero dependencies.** Pure Python 3.9+ stdlib. No psutil, no pip, no
 third-party anything — it reads `/proc`, `/sys`, and (when present)
-`nvidia-smi` directly.
+`nvidia-smi` directly. NVIDIA, AMD and Intel GPUs all work, several at once.
 
 ## GUI client (Linux desktop)
 
@@ -91,7 +91,8 @@ propagated to iOS / Windows / Linux with `tools/emit_theme.py` +
 | Disk used/total | `statvfs("/")` | Linux counterpart of Windows `C:\` volume |
 | Net KB/s | `/proc/net/dev` | sums all non-loopback interfaces |
 | Process list | `/proc/<pid>/{stat,statm,cmdline}` | top-N by CPU/mem; name = `comm` (15-char kernel limit), `isSystem` via uid/ppid rules |
-| GPU | `nvidia-smi` subprocess, cached 2 s | `null` when no NVIDIA GPU; per-process GPU fields stay `null` (PDH-equivalent not available) |
+| GPU (NVIDIA) | `nvidia-smi` subprocess, cached 2 s | every card; per-process memory and utilization from compute-apps + pmon |
+| GPU (AMD, Intel) | `/sys/class/drm`, hwmon, `/proc/<pid>/fdinfo` | every card, no extra tools; a powered-down card is reported idle and not woken; per-process figures need the agent to run as the same user (or root) |
 | Uptime | `/proc/uptime` | |
 
 **Not read / not done:** no WMI, no PDH counters, no registry, no event
@@ -176,8 +177,8 @@ First run prints the LAN URL and writes the token into `config.json`
 
 `PULSE_GPU_PROC=0` in the environment disables the per-process GPU
 subprocesses entirely (lean mode; the fields stay null, which PROTOCOL.md
-allows). The GPU object itself (one cheap `nvidia-smi --query-gpu` every
-2 s) keeps working.
+allows). The GPU readings themselves (one cheap `nvidia-smi --query-gpu`
+every 2 s, plus the kernel's own files for AMD and Intel) keep working.
 
 Relay (on by default): set `"relayEnabled": false` and restart to disable. On
 first connect the agent registers its `agent_id.json` id with the relay and
@@ -246,8 +247,7 @@ snapshot_accuracy 18, soak 300 s).
 ## Differences from the Windows agent (intentional)
 
 - Stats come from `/proc` + `/sys` + `nvidia-smi` instead of psutil/PDH.
-  Per-process GPU utilization/memory are `null` (no PDH equivalent); the
-  GPU block itself works on any NVIDIA box with `nvidia-smi`.
+  AMD and Intel GPUs are read from the kernel's DRM files instead of D3DKMT.
 - `shutdown` only schedules in minutes natively, so second-granularity
   delays go through `systemd-run --on-active` (fallback: detached sleeper).
 - Process names are the kernel's 15-char `comm` (Windows reports full

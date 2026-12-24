@@ -713,6 +713,23 @@ class CoreGaugeUI:
         box.get_style_context().add_class("card")
         return box
 
+    def _show_more_gpus(self, gpus):
+        """One line per GPU after the main one, at the foot of the GPU card."""
+        while len(self.more_gpus) < len(gpus):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name, readings = self._label("", "detail"), self._label("", "detail")
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            row.pack_start(name, True, True, 0)
+            row.pack_end(readings, False, False, 0)
+            self.gpu_card.pack_start(row, False, False, 0)
+            row.show_all()
+            self.more_gpus.append((row, name, readings))
+        for i, (row, name, readings) in enumerate(self.more_gpus):
+            row.set_visible(i < len(gpus))
+            if i < len(gpus):
+                name.set_text(str(gpus[i].get("name", "GPU")))
+                readings.set_text(core.fmt_gpu_line(gpus[i]))
+
     def _label(self, text, cls="detail", xalign=0):
         lbl = Gtk.Label(label=text, xalign=xalign)
         lbl.get_style_context().add_class(cls)
@@ -814,6 +831,8 @@ class CoreGaugeUI:
         row.pack_start(info, True, True, 0)
         self.gpu_card.pack_start(row, False, False, 0)
         self.gpu_card.pack_start(self.spark_gpu, False, False, 0)
+        # Further GPUs: one line each, [(row, name label, readings label)]
+        self.more_gpus = []
 
         self.gauge_grid = Gtk.Grid()
         self.gauge_grid.set_column_spacing(12)
@@ -2071,8 +2090,10 @@ class CoreGaugeUI:
         self.cpu_detail.set_text(" · ".join(parts) if parts else "\u2014")
         self.spark_cpu.push(usage)
 
-        gpu = snap.get("gpu")
-        if isinstance(gpu, dict):
+        gpus = core.gpu_list(snap)
+        self._show_more_gpus(gpus[1:])
+        if gpus:
+            gpu = gpus[0]
             gusage = gpu.get("usage") or 0.0
             self.ring_gpu.set_ring(gusage)
             self._set_temp_pill(self.temp_gpu, gpu.get("temperature"))

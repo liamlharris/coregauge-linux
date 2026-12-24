@@ -153,7 +153,7 @@ def main():
         st, d = req("/snapshot", AUTH_VALUE)
         check("snapshot -> 200", st == 200, st)
         top = {"schema", "timestamp", "pcName", "osVersion", "uptime", "cpu", "gpu",
-               "memory", "disk", "network", "pressure", "processes"}
+               "gpus", "memory", "disk", "network", "pressure", "processes"}
         # 2026-12-16 deliberate wire evolution (power-user round, PROTOCOL.md
         # "Additive expansion"): top-level `pressure` (PSI, Linux-only; the
         # Windows agent emits null), plus nested cpu.perCore / gpu.powerW /
@@ -183,10 +183,13 @@ def main():
                    and len(cpu["perCore"]) == cpu.get("cores")
                    and all(is_num(v) for v in cpu["perCore"])),
                   cpu.get("perCore"))
-            gpu = d["gpu"]
-            check("gpu is object-or-null (GPUDTO?)",
-                  gpu is None or isinstance(gpu, dict), t_name(gpu))
-            if isinstance(gpu, dict):
+            gpus = d["gpus"]
+            check("gpus is a list of objects",
+                  isinstance(gpus, list) and all(isinstance(g, dict) for g in gpus),
+                  t_name(gpus))
+            check("gpu is the first of gpus, or null (GPUDTO?)",
+                  d["gpu"] == (gpus[0] if gpus else None), t_name(d["gpu"]))
+            for gpu in gpus:
                 check("gpu keys exactly {usage,temperature,memoryUsedGB,memoryTotalGB,name,powerW,throttleReasons}",
                       set(gpu.keys()) == {"usage", "temperature", "memoryUsedGB", "memoryTotalGB", "name", "powerW", "throttleReasons"},
                       sorted(gpu.keys()))

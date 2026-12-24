@@ -92,7 +92,7 @@ def _restore():
 
 
 class _FakeSampler:
-    _gpu = None
+    _gpus = []
     _last_gpu_poll = 0.0
     _pc_name = "test-pc"
     def note_activity(self):
@@ -121,7 +121,7 @@ try:
     rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                 "test-agent-id", directory=hdir,
                                 wall=clock.wall, mono=clock.mono)
-    rec._gpu_snapshot = lambda: None
+    rec._gpu_snapshot = lambda: []
     check("first tick writes nothing (baselines only)",
           rec._collect_light(now=G1 + 1.0) is None)
     # Wall moves 16 s (G1+1 -> G2+2), mono moves 15 s: the rates must
@@ -371,7 +371,7 @@ try:
     grec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                  "test-agent-id", directory=gdir,
                                  wall=gclock.wall, mono=gclock.mono)
-    grec._gpu_snapshot = lambda: None
+    grec._gpu_snapshot = lambda: []
     check("gap: baseline tick", grec._collect_light() is None)
     gclock.set(G2 + 0.5, 1046.0)   # mono jumped 46 s (a suspend)
     check("gap > 2 intervals writes nothing", grec._collect_light() is None)
@@ -403,7 +403,7 @@ try:
     rrec2 = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                   "test-agent-id", directory=rdir2,
                                   wall=rclock.wall, mono=rclock.mono)
-    rrec2._gpu_snapshot = lambda: None
+    rrec2._gpu_snapshot = lambda: []
     check("reset: baseline", rrec2._collect_light() is None)
     rclock.set(G2 + 0.5, 1015.0)
     s = rrec2._collect_light()
@@ -426,7 +426,7 @@ try:
     nrec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                  "test-agent-id", directory=ndir,
                                  wall=nclock.wall, mono=nclock.mono)
-    nrec._gpu_snapshot = lambda: None
+    nrec._gpu_snapshot = lambda: []
     check("nan helpers: inf/-inf -> None",
           agent._finite_or_none(float("inf")) is None
           and agent._finite_or_none(float("-inf")) is None
@@ -460,7 +460,7 @@ try:
     srec1 = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                   "test-agent-id", directory=sdir,
                                   wall=sclock.wall, mono=sclock.mono)
-    srec1._gpu_snapshot = lambda: None
+    srec1._gpu_snapshot = lambda: []
     written = []
     check("restart: baseline", srec1._collect_light() is None)
     for i in range(1, 4):
@@ -582,7 +582,7 @@ try:
     wj_rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                    "test-agent-id", directory=wj_dir,
                                    wall=wj_clock.wall, mono=wj_clock.mono)
-    wj_rec._gpu_snapshot = lambda: None
+    wj_rec._gpu_snapshot = lambda: []
     check("walljump: baseline tick", wj_rec._collect_light() is None)
     wj_clock.set(G1 + 6 * 3600 + 15.0, 1015.0)  # wall +6 h, mono only +15 s
     check("wall jump > 2 intervals writes nothing",
@@ -604,7 +604,7 @@ try:
     bh_rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                    "test-agent-id", directory=bh_dir,
                                    wall=bh_clock.wall, mono=bh_clock.mono)
-    bh_rec._gpu_snapshot = lambda: None
+    bh_rec._gpu_snapshot = lambda: []
     check("behind: baseline", bh_rec._collect_light() is None)
     bh_clock.set(G2 + 0.5, 1015.0)
     bh_s1 = bh_rec._collect_light()
@@ -713,7 +713,7 @@ try:
     wja_rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                     "test-agent-id", directory=wja_dir,
                                     wall=wja_clock.wall, mono=wja_clock.mono)
-    wja_rec._gpu_snapshot = lambda: None
+    wja_rec._gpu_snapshot = lambda: []
     check("7b2a: baseline tick", wja_rec._collect_light() is None)
     wja_clock.set(G1 - 3585.0, 1015.0)  # 1 h BACK
     check("7b2a: rewind tick skipped", wja_rec._collect_light() is None)
@@ -731,7 +731,7 @@ try:
     wjb_rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                     "test-agent-id", directory=wjb_dir,
                                     wall=wjb_clock.wall, mono=wjb_clock.mono)
-    wjb_rec._gpu_snapshot = lambda: None
+    wjb_rec._gpu_snapshot = lambda: []
     check("7b2b: baseline tick", wjb_rec._collect_light() is None)
     wjb_clock.set(G1 + 30.5, 1030.0)  # grid jump exactly 30
     wjb_s = wjb_rec._collect_light()
@@ -748,7 +748,7 @@ try:
     wjc_rec = agent.HistoryRecorder(_FakeSampler(), {"historyEnabled": True},
                                     "test-agent-id", directory=wjc_dir,
                                     wall=wjc_clock.wall, mono=wjc_clock.mono)
-    wjc_rec._gpu_snapshot = lambda: None
+    wjc_rec._gpu_snapshot = lambda: []
     check("7b2c: baseline tick", wjc_rec._collect_light() is None)
     wjc_clock.set(G1 + 60.0, 1045.0)  # grid jump 60 > 30 -> skip
     check("7b2c: 4-interval wall jump writes nothing",
