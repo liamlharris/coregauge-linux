@@ -144,6 +144,8 @@ try:
         "hwmon/hwmon3/power1_average": 301500000})
     amd.card(2, "0000:04:00.0", "0x10de", "0x2204", "nvidia", {})
     gpus, _, _ = amd.read()
+    check("amd: the RAM set aside for the integrated GPU is not shown as VRAM",
+          (gpus[1]["memoryUsedGB"], gpus[1]["memoryTotalGB"]) == (0.0, 0.0), gpus)
     check("amd: the card comes before the integrated GPU, NVIDIA is left to nvidia-smi",
           [g["name"] for g in gpus]
           == ["AMD Radeon RX 7900 XTX", "AMD Radeon Graphics"], gpus)
