@@ -254,3 +254,16 @@ snapshot_accuracy 18, soak 300 s).
   image names). The denylist accounts for truncated forms.
 - No Windows service manager: `supervise_agent.py` + a systemd user unit
   (installed by `install.sh`) cover crash recovery and boot start.
+
+## License
+
+Copyright (C) 2026 William Harris
+
+CoreGauge for Linux is free software. You can use, change and share it under
+the [GNU General Public License, version 3](LICENSE) (`GPL-3.0-only`). It comes
+with no warranty.
+
+The CoreGauge name and logo are not included. The license gives you no right to
+use them as your own name or branding (GPL section 7(e)). You can pass on
+unmodified copies as they are; if you distribute a changed version, give it a
+different name and icon.
