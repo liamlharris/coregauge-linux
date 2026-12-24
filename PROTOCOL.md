@@ -69,6 +69,9 @@ network client.
   (`historyEnabled: false`, or an agent predating the feature: keys absent
   — that absence is the app's cue to never call `/history`). Additive:
   older clients ignore them.
+  `"alertEvents"` is added while the relay is enabled: this PC checks the
+  Smart Alerts itself and reports them (see "Alert events"), so the app can
+  leave that to a push.
 - `history.stale`: true when the newest recorded tick is older than
   3 × interval — a wedged or suspended recorder must not look healthy.
   Additive; older clients ignore it.
@@ -405,6 +408,37 @@ tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.
+
+### Alert events
+
+With history and the relay both on, the agent checks the app's Smart Alerts
+after every 15 s sample, with the app's own limits, and tells the relay. The
+relay pushes them to the paired phones that asked for that alert (Premium). iOS
+decides when a closed app may check by itself, which can take hours.
+
+```json
+{"type": "event", "event": "job", "at": "2026-12-24T03:12:00Z", "part": "gpu", "seconds": 15120, "usage": 93.6}
+{"type": "event", "event": "heat", "at": "...", "cpuTemp": 91.0, "gpuTemp": 86.2}
+{"type": "event", "event": "memory", "at": "...", "usedGB": 31.0, "totalGB": 32.0, "app": "ollama", "appMB": 20480}
+{"type": "event", "event": "cpu", "at": "...", "app": "blender"}
+{"type": "event", "event": "disk", "at": "...", "freeGB": 38.2, "totalGB": 500.0}
+{"type": "event", "event": "restart", "at": "..."}
+```
+- `job`: 10 minutes or more of work have ended. Work starts when 10 minutes
+  average 30 % GPU or 50 % CPU. It has ended when 3 minutes average under 15 %, or
+  under a third of what the job used. `at` is when, `seconds` how long it took,
+  `usage` its average. A job on both is reported once, as `gpu`. A sleeping PC,
+  or one that lost power, reports none.
+- `heat`: over 80 °C for 2 minutes; only the parts over it are named.
+- `memory`: 95 % or more for 2 minutes. `cpu`: 90 % or more for 10 minutes.
+  `disk`: under 10 % free on the system drive. `app` is the one that uses the
+  most, left out when unknown.
+- `restart`: the PC was still recording less than 10 minutes before it started
+  (`at`), and the app had not asked for a shutdown or restart.
+- What lasts is repeated every 10 minutes; the relay keeps the minimum gap per
+  phone. An event is sent only while the relay says `entitled`, and again after a
+  reconnect, until the relay answers `{"type": "eventAck", "event", "at"}` or it is
+  old news (`job` 6 h, `restart` 24 h, others 10 minutes).
 
 ## CPU temperature source
 

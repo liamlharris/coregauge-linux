@@ -89,6 +89,7 @@ unit)
   run log_rotation 120 python3 test_log_rotation.py
   run sampler_period 180 python3 test_sampler_period.py
   run history 120 python3 test_history.py
+  run alerts 60 python3 test_alerts.py
   run relay 180 python3 test_relay.py
   run poweruser_fields 120 python3 test_poweruser_fields.py
   run smi_sweep 300 python3 test_smi_sweep.py
