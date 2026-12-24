@@ -58,7 +58,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "agent.log")
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "liamlharris/coregauge-linux"
 
 DEFAULT_CONFIG = {
@@ -3251,7 +3251,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
             relay = getattr(self.server, "relay", None)
             if relay is not None:
-                if "features" in payload:
+                if "features" in payload and relay.takes_alerts:
                     payload["features"].append("alertEvents")
                 # Additive relay advertisement (PROTOCOL.md): the key is
                 # present only when relayEnabled — its absence is the
@@ -4506,6 +4506,9 @@ class RelayClient(threading.Thread):
         self.entitlement = None
         self._last_logged_ent = None  # reconnects don't re-log an unchanged state
         self._events = {}  # alert events by kind, until the relay acks them
+        # Said by the relay on every connection. Until it does, nothing about
+        # this PC is sent that a paired device didn't ask for.
+        self.takes_alerts = False
 
     def _note_entitlement(self, fr):
         """Store a relay {"type":"entitlement"} push. Reset on every new
@@ -4520,6 +4523,7 @@ class RelayClient(threading.Thread):
             log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
                 + (f", expires {exp}" if exp else "") + ")")
         self.entitlement = new
+        self.takes_alerts = fr.get("alerts") is True
         self._send_events()
 
     def notify(self, event):
@@ -4535,8 +4539,8 @@ class RelayClient(threading.Thread):
                 self._events.pop(kind, None)
                 continue
             sock, ent = self._sock, self.entitlement
-            if sock is None or not (ent and ent["entitled"]):
-                continue  # sent when the relay says "entitled", which follows every connect
+            if sock is None or not self.takes_alerts or not (ent and ent["entitled"]):
+                continue  # sent when the relay says it takes them, which follows every connect
             try:
                 with self._wlock:
                     _ws_send(sock, 1, json.dumps({"type": "event", **event}).encode())
@@ -4637,6 +4641,7 @@ class RelayClient(threading.Thread):
         # Unknown until THIS connection's push arrives: a relay without the
         # entitlement push must not leave a stale "premium" on display.
         self.entitlement = None
+        self.takes_alerts = False
         self._sock = sock
         log("relay: connected")
         try:

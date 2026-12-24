@@ -69,7 +69,7 @@ network client.
   (`historyEnabled: false`, or an agent predating the feature: keys absent
   — that absence is the app's cue to never call `/history`). Additive:
   older clients ignore them.
-  `"alertEvents"` is added while the relay is enabled: this PC checks the
+  `"alertEvents"` is added while the relay says it takes them: this PC checks the
   Smart Alerts itself and reports them (see "Alert events"), so the app can
   leave that to a push.
 - `history.stale`: true when the newest recorded tick is older than
@@ -420,7 +420,8 @@ replays each one against its own HTTP server over loopback and answers
 handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
 The relay may also push `{"type": "entitlement", "mode", "entitled",
-"expires"}` (no `id`, no reply); the agent stores it for `/health`
+"expires", "alerts"}` (no `id`, no reply; `alerts` is true when it can push
+alert events, absent on older relays); the agent stores it for `/health`
 `relay.premium` and logs `relay: premium active|inactive` on change.
 Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded; the agent adds
 an internal `X-CoreGauge-Via-Relay: 1` to every replayed frame (a frame cannot
@@ -457,7 +458,8 @@ decides when a closed app may check by itself, which can take hours.
 - `restart`: the PC was still recording less than 10 minutes before it started
   (`at`), and the app had not asked for a shutdown or restart.
 - What lasts is repeated every 10 minutes; the relay keeps the minimum gap per
-  phone. An event is sent only while the relay says `entitled`, and again after a
+  phone. An event is sent only while the relay says both `entitled` and
+  `"alerts": true` in its entitlement frame, and again after a
   reconnect, until the relay answers `{"type": "eventAck", "event", "at"}` or it is
   old news (`job` 6 h, `restart` 24 h, others 10 minutes).
 
