@@ -1393,6 +1393,8 @@ class DrmGpus:
         if usage is None:
             return None  # no reading (yet) is not 0 %
         total = card["vram"] or 0
+        if total < _GIB:
+            total = 0  # the bit of RAM set aside for a CPU's built-in graphics
         return {
             "usage": round(min(100.0, max(0.0, float(usage))), 1),
             "temperature": temp,
