@@ -302,7 +302,25 @@ def fmt_ghz(mhz):
 
 
 def fmt_vram(used_gb, total_gb):
-    return f"{used_gb:.1f} / {total_gb:.0f} GB VRAM"
+    """"" when the GPU reports no memory of its own (total 0)."""
+    return f"{used_gb:.1f} / {total_gb:.0f} GB VRAM" if total_gb > 0 else ""
+
+
+def gpu_list(snap):
+    """Every GPU, the main one first. Older agents send only "gpu"."""
+    gpus = snap.get("gpus")
+    if not isinstance(gpus, list) or not gpus:
+        gpus = [snap.get("gpu")]
+    return [g for g in gpus if isinstance(g, dict)]
+
+
+def fmt_gpu_line(gpu):
+    """A further GPU's readings: "97% · 71°C · 20.0 / 24 GB VRAM"."""
+    temp = gpu.get("temperature")
+    parts = [f"{gpu.get('usage') or 0.0:.0f}%",
+             fmt_celsius(temp) if temp is not None else "",
+             fmt_vram(gpu.get("memoryUsedGB") or 0.0, gpu.get("memoryTotalGB") or 0.0)]
+    return " · ".join(p for p in parts if p)
 
 
 def fmt_mem_string(used_gb, total_gb):
@@ -434,15 +452,21 @@ def validate_snapshot(snap):
         problems.append(f"cpu.cores: not a positive int ({cores!r})")
 
     gpu = snap.get("gpu")
-    if gpu is not None:
-        if not isinstance(gpu, dict):
-            problems.append("gpu: not an object|null")
-        else:
-            num(gpu, "usage", "gpu")
-            opt_num(gpu, "temperature", "gpu")
-            num(gpu, "memoryUsedGB", "gpu")
-            num(gpu, "memoryTotalGB", "gpu")
-            stri(gpu, "name", "gpu")
+    gpus = snap.get("gpus", [])  # older agents: absent
+    if gpu is not None and not isinstance(gpu, dict):
+        problems.append("gpu: not an object|null")
+    if not isinstance(gpus, list):
+        problems.append("gpus: not a list")
+        gpus = []
+    for lab, g in [("gpu", gpu)] + [(f"gpus[{i}]", g) for i, g in enumerate(gpus)]:
+        if isinstance(g, dict):
+            num(g, "usage", lab)
+            opt_num(g, "temperature", lab)
+            num(g, "memoryUsedGB", lab)
+            num(g, "memoryTotalGB", lab)
+            stri(g, "name", lab)
+        elif lab != "gpu":
+            problems.append(f"{lab}: not an object")
 
     mem = snap.get("memory")
     num(mem, "usedGB", "memory")
@@ -865,7 +889,6 @@ def cmd_smoke(host=None, port=0, tok=None):
         return 1
     problems = validate_snapshot(snap)
     cpu = snap.get("cpu", {})
-    gpu = snap.get("gpu")
     mem = snap.get("memory", {})
     dsk = snap.get("disk", {})
     net = snap.get("network", {})
@@ -877,13 +900,13 @@ def cmd_smoke(host=None, port=0, tok=None):
           f"temp={'n/a' if temp is None else fmt_celsius(temp)}  "
           f"clock={'n/a' if clock is None else fmt_ghz(clock)}  "
           f"cores={cpu.get('cores')}")
-    if gpu:
+    for gpu in gpu_list(snap):
         gtemp = gpu.get("temperature")
         print(f"  gpu      {gpu.get('usage')}%  "
               f"temp={'n/a' if gtemp is None else fmt_celsius(gtemp)}  "
               f"{fmt_vram(gpu.get('memoryUsedGB', 0), gpu.get('memoryTotalGB', 0))}  "
               f"{gpu.get('name')!r}")
-    else:
+    if not gpu_list(snap):
         print("  gpu      (no GPU sensor)")
     print(f"  memory   {fmt_mem_string(mem.get('usedGB', 0), mem.get('totalGB', 0))}")
     print(f"  disk     {fmt_disk_size(dsk.get('usedGB', 0), dsk.get('totalGB', 0))}  "

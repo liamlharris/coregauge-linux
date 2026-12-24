@@ -100,6 +100,12 @@ Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names)
   "gpu":    {"usage": 14.0, "temperature": 48.1, "memoryUsedGB": 14.7, "memoryTotalGB": 15.9,
              "powerW": 285.3, "throttleReasons": [],
              "name": "NVIDIA GeForce RTX 5070 Ti"},
+  "gpus":   [{"usage": 14.0, "temperature": 48.1, "memoryUsedGB": 14.7, "memoryTotalGB": 15.9,
+              "powerW": 285.3, "throttleReasons": [],
+              "name": "NVIDIA GeForce RTX 5070 Ti"},
+             {"usage": 2.0, "temperature": null, "memoryUsedGB": 0.4, "memoryTotalGB": 0,
+              "powerW": null, "throttleReasons": null,
+              "name": "Intel UHD Graphics 770"}],
   "memory": {"usedGB": 13.4, "totalGB": 31.2, "swap": {"usedGB": 0.9, "totalGB": 64.0}},
   "disk":   {"readMBs": 4.2, "writeMBs": 1.1, "usedGB": 1160.0, "totalGB": 1900.0},
   "network":{"downloadKBs": 350.0, "uploadKBs": 60.0},
@@ -114,11 +120,23 @@ Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names)
 Field notes:
 - `cpu.temperature`: **may be null** — desktop PCs often expose no CPU thermal sensor
   without vendor tools. Swift client should treat null as "unavailable" (show "n/a").
-  `gpu.temperature` comes from `nvidia-smi` and is normally present.
-- `gpu.memoryUsedGB` / `gpu.memoryTotalGB`: system-wide VRAM of the FIRST GPU,
-  from `nvidia-smi memory.used` / `memory.total` (MiB ÷ 1024, 2 dp floats).
-  Never individually null — an unparseable value (e.g. `[N/A]`) nulls the whole
-  `gpu` object. Linux agent is NVIDIA-only: AMD/Intel GPUs report `gpu: null`.
+  `gpu.temperature` may be null too: integrated GPUs often have no sensor of
+  their own.
+- `gpus` (ADDED, additive, schema stays 1): EVERY GPU the agent can read, each
+  entry with exactly the keys of `gpu`. `gpu` is the main card and always equals
+  `gpus[0]`; with no readable GPU, `gpu` is null and `gpus` is `[]`. Order:
+  NVIDIA cards (nvidia-smi order), then other cards with their own memory, then
+  integrated GPUs, each by PCI address. A client that finds no `gpus` key is
+  talking to an older agent and falls back to `gpu`.
+- `usage`, `memoryUsedGB`, `memoryTotalGB` and `name` are NEVER null inside a GPU
+  object: the first iPhone and Mac releases reject the whole snapshot otherwise.
+  A GPU whose usage can't be read is left out of `gpus` instead of being reported
+  as 0 %. `memoryTotalGB: 0` means "not reported" (integrated GPUs share system
+  memory, some drivers don't say): clients hide the VRAM figure.
+- Linux sources: `nvidia-smi` for NVIDIA (MiB ÷ 1024, 2 dp floats); for AMD and
+  Intel the kernel's own files (`/sys/class/drm`, hwmon, `/proc/<pid>/fdinfo`)
+  and the i915/xe memory-region queries. A card the kernel has powered down is
+  reported as 0 % and is not woken up to be read.
 - `cpu.clockSpeed`: MHz (may be null if unavailable). `cpu.usage`: % of TOTAL capacity
   (all cores = 100%), matching Task Manager semantics.
 - `disk`: rates for the system disk; `usedGB`/`totalGB` for the C: volume.
@@ -132,10 +150,10 @@ Field notes:
   core indexing in that case. **null** when the deltas are unavailable
   (first sample after agent start) — clients show "n/a" until the next
   tick.
-- `gpu.powerW` (ADDED): board power draw in watts from `nvidia-smi power.draw`
-  (tolerant parsing, like the history recorder's `gpuPowerW`). **null** when
-  there is no NVIDIA GPU or the field is unavailable. Reads the FIRST GPU
-  only — multi-GPU rigs are not represented (same as the gpu object itself).
+- `gpu.powerW` (ADDED): board power draw in watts, from `nvidia-smi power.draw`
+  (tolerant parsing, like the history recorder's `gpuPowerW`) or, on Linux, the
+  AMD/Intel driver's hwmon sensor. **null** when the field is unavailable. Each
+  entry of `gpus` carries its own card's figure.
 - `memory.swap` (ADDED): `{usedGB, totalGB}` — pagefile/swap. Linux:
   SwapTotal/SwapFree from /proc/meminfo; Windows: psutil.swap_memory().
   **null** when total is 0 (no pagefile/swap configured).
@@ -165,7 +183,7 @@ Field notes:
   the default union order is returned. Unknown values get 400 `{"error": ...}`.
   Sorting never changes list membership beyond the cap — the union already
   contains every metric's top `topPerMetric`.
-- `gpu` object itself may be **null** if no NVIDIA GPU / nvidia-smi unavailable.
+- `gpu` object itself may be **null** if no GPU can be read; `gpus` is then `[]`.
 
 #### Snapshot schema versioning
 
@@ -223,8 +241,8 @@ mapping so both agents answer identically for the same throttle state
 Note: `hw_slowdown` usually appears together with `hw_thermal_slowdown` /
 `hw_power_brake_slowdown`; clients may group them.
 
-Rules: an empty list means "not throttled"; `null` (with the rest of the
-`gpu` object) means no GPU data; unknown future driver bits are SKIPPED
+Rules: an empty list means "not throttled"; `null` means the card doesn't
+report it (every AMD and Intel GPU, for now); unknown future driver bits are SKIPPED
 (never invented strings); deprecated names may still be emitted when the
 driver reports them — clients treat them as informational. Windows maps
 the same NVML bitmask / `nvidia-smi.exe` query to these exact strings,
@@ -249,6 +267,9 @@ Time-series samples recorded by the agent itself, for the app's History tab
   `gpuTemp`, `gpuMemUsedGB`, `gpuPowerW`, `memUsedGB`, `swapUsedGB`,
   `downKBs`, `upKBs`, `diskReadMBs`, `diskWriteMBs`. Rounding matches
   /snapshot: 1 dp for %/temps/rates, 2 dp for GB.
+- With several GPUs, `gpuUsage` and `gpuTemp` are the HIGHEST across all of them
+  (null when none gives a reading), so an alert on heat or load covers every
+  card. `gpuMemUsedGB` and `gpuPowerW` stay the main card's (`gpus[0]`).
 - Persistence: `history/history-YYYYMMDD.jsonl` (UTC day), compact JSON,
   append+flush per line, fsync every 20 lines and at shutdown. Torn tails
   and unparseable lines are skipped on load — a crash mid-append never

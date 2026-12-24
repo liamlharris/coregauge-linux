@@ -20,6 +20,9 @@ by config flags and denylists.
 
 import atexit
 import base64
+import ctypes
+import fcntl
+import glob
 import hashlib
 import hmac
 import http.client
@@ -913,6 +916,31 @@ def _parse_power_w(s):
         return None
 
 
+def _parse_nvidia_rows(out) -> list:
+    """One /snapshot GPU per nvidia-smi row (_GPU_QUERY_FIELDS, plus an
+    optional power.draw). Strict: a row with any unparseable field becomes
+    None, which keeps the other rows' positions (and readings) intact."""
+    rows = []
+    for row in (out or "").strip().splitlines():
+        try:
+            name, temp, util, m_used, m_total, *power = [
+                s.strip() for s in row.split(",")]
+            gpu = {
+                "usage": float(util),
+                "temperature": float(temp),
+                "memoryUsedGB": round(float(m_used) / 1024.0, 2),
+                "memoryTotalGB": round(float(m_total) / 1024.0, 2),
+                "name": name,
+            }
+        except ValueError:
+            rows.append(None)
+            continue
+        if power:
+            gpu["powerW"] = _parse_power_w(power[0])
+        rows.append(gpu)
+    return rows
+
+
 def _gpu_spawn_argv(argv, timeout, clock=None):
     """Core bounded spawn (r23-B1). NEVER raises, NEVER wedges the
     caller: Popen + communicate(timeout); on timeout kill() then
@@ -983,12 +1011,406 @@ def _gpu_spawn(query_fields, timeout, clock=None):
          "--format=csv,noheader,nounits"], timeout, clock)
 
 
+# ---- AMD and Intel GPUs (sysfs + DRM fdinfo) --------------------------------
+# nvidia-smi only knows NVIDIA cards. The amdgpu, i915 and xe kernel drivers
+# publish the same readings in /sys/class/drm, world-readable, so no vendor
+# tool and no root is needed. What each driver offers differs:
+#   usage   AMD: gpu_busy_percent. Intel has no such file, so usage comes from
+#           the per-process engine counters in /proc/<pid>/fdinfo (the busiest
+#           engine, like Task Manager). That only covers processes this user
+#           may read; with none visible (a headless box running its jobs as
+#           another user) the GPU's awake time stands in for it.
+#   memory  AMD: mem_info_vram_*. Intel: the size comes from a driver query,
+#           the use from fdinfo. 0 / 0 means "not reported" (integrated Intel
+#           GPUs have no memory of their own).
+#   temp    hwmon; integrated Intel GPUs have no sensor (null).
+#   power   hwmon power (AMD cards) or energy counter (Intel cards). Null for
+#           AMD APUs, whose sensor includes the CPU.
+# A card the kernel has powered down (a laptop's second GPU) is reported idle
+# without touching its sensors: reading them would wake it up again.
+_GIB = 1024.0 ** 3
+_DRM_VENDORS = {0x1002: "AMD", 0x8086: "Intel"}
+_AMDGPU_IDS = "/usr/share/libdrm/amdgpu.ids"
+_PCI_IDS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
+            "/usr/share/pci.ids", "/var/lib/pciutils/pci.ids")
+_DRM_IOCTL_XE_DEVICE_QUERY = 0xC0286440  # include/uapi/drm/xe_drm.h
+_DRM_IOCTL_I915_QUERY = 0xC0106479       # include/uapi/drm/i915_drm.h
+
+
+def _read_num(path: str, base: int = 10):
+    """Integer from a one-value sysfs file; None on any error."""
+    t = _read_file(path)
+    try:
+        return int(t.strip(), base) if t is not None else None
+    except ValueError:
+        return None
+
+
+def _amdgpu_ids_name(device: int, revision: int, path: str = _AMDGPU_IDS):
+    """Marketing name from libdrm's table ("7550,<tab>C0,<tab>AMD Radeon ...")."""
+    for line in (_read_file(path) or "").splitlines():
+        parts = [p.strip() for p in line.split(",", 2)]
+        if len(parts) == 3 and not line.startswith("#"):
+            try:
+                if (int(parts[0], 16), int(parts[1], 16)) == (device, revision):
+                    return parts[2]
+            except ValueError:
+                continue
+    return None
+
+
+def _pci_ids_name(vendor: int, device: int, paths=_PCI_IDS):
+    """Name from the PCI id list: "DG2 [Arc A770]" -> "Intel Arc A770"."""
+    for path in paths:
+        text = _read_file(path)
+        if not text:
+            continue
+        in_vendor = False
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith("\t"):
+                if in_vendor:
+                    break  # past this vendor's devices
+                in_vendor = line.lower().startswith(f"{vendor:04x} ")
+            elif in_vendor and line[1:].lower().startswith(f"{device:04x} "):
+                name = line[1:].split(None, 1)[1].strip()
+                m = re.search(r"\[([^\]]+)\]", name)
+                return f"{_DRM_VENDORS[vendor]} {m.group(1) if m else name}"
+    return None
+
+
+def _intel_vram_total(node: str, driver: str) -> int:
+    """Bytes of memory on an Intel card, 0 when it has none or on any error.
+    Neither driver has a sysfs file for this; both answer a query on the
+    render node."""
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    except OSError:
+        return 0
+    try:
+        if driver == "xe":
+            # struct drm_xe_device_query, asked twice: size, then data.
+            req = bytearray(struct.pack("=QIIQQQ", 0, 1, 0, 0, 0, 0))
+            fcntl.ioctl(fd, _DRM_IOCTL_XE_DEVICE_QUERY, req, True)
+            size = struct.unpack_from("=I", req, 12)[0]
+            data = ctypes.create_string_buffer(size)
+            req = bytearray(struct.pack(
+                "=QIIQQQ", 0, 1, size, ctypes.addressof(data), 0, 0))
+            fcntl.ioctl(fd, _DRM_IOCTL_XE_DEVICE_QUERY, req, True)
+            first = 8
+        else:
+            # struct drm_i915_query with one drm_i915_query_item.
+            item = ctypes.create_string_buffer(struct.pack("=QiIQ", 4, 0, 0, 0))
+            req = bytearray(struct.pack("=IIQ", 1, 0, ctypes.addressof(item)))
+            fcntl.ioctl(fd, _DRM_IOCTL_I915_QUERY, req, True)
+            size = struct.unpack_from("=i", item, 8)[0]
+            if size <= 0:
+                return 0
+            data = ctypes.create_string_buffer(size)
+            struct.pack_into("=QiIQ", item, 0, 4, size, 0,
+                             ctypes.addressof(data))
+            fcntl.ioctl(fd, _DRM_IOCTL_I915_QUERY, req, True)
+            first = 16
+        # Both answers: a count, then 88-byte regions that start with
+        # u16 class (1 = on the card), u16 instance, u32, u64 size.
+        return sum(total for klass, _inst, _pad, total in (
+            struct.unpack_from("=HHIQ", data, first + 88 * i)
+            for i in range(struct.unpack_from("=I", data)[0])) if klass == 1)
+    except (OSError, struct.error, ValueError):
+        return 0
+    finally:
+        os.close(fd)
+
+
+def _parse_drm_fdinfo(text: str):
+    """One /proc/<pid>/fdinfo/<fd> -> (pdev, client id, engines, memory), or
+    None when the driver publishes no usage there. engines: {name: (busy,
+    total or None, capacity)}, busy in ns when total is None, else both in
+    cycles. memory: {region: bytes}."""
+    pdev = client = None
+    busy, total, capacity, memory = {}, {}, {}, {}
+    rank = {"drm-total-": 0, "drm-memory-": 1, "drm-resident-": 2}
+    for line in text.splitlines():
+        key, sep, val = line.partition(":")
+        if not sep or not key.startswith("drm-"):
+            continue
+        val = val.strip()
+        if key == "drm-pdev":
+            pdev = val
+            continue
+        if key == "drm-client-id":
+            client = val
+            continue
+        num, _, unit = val.partition(" ")
+        if not num.isdigit():
+            continue
+        num = int(num)
+        if key.startswith("drm-engine-capacity-"):
+            capacity[key[20:]] = max(1, num)
+        elif key.startswith("drm-engine-"):
+            busy[key[11:]] = num
+        elif key.startswith("drm-cycles-"):
+            busy[key[11:]] = num
+        elif key.startswith("drm-total-cycles-"):
+            total[key[17:]] = num
+        else:
+            for prefix, r in rank.items():
+                if key.startswith(prefix):
+                    region = key[len(prefix):]
+                    size = num * {"KiB": 1024, "MiB": 1048576}.get(unit, 1)
+                    if r >= memory.get(region, (-1, 0))[0]:
+                        memory[region] = (r, size)
+    if pdev is None or client is None or not (busy or memory):
+        return None
+    return (pdev, client,
+            {n: (b, total.get(n), capacity.get(n, 1)) for n, b in busy.items()},
+            {n: size for n, (_r, size) in memory.items()})
+
+
+class DrmGpus:
+    """Every AMD and Intel GPU, plus which processes use them. The sampler and
+    the history recorder share ONE instance: usage and power are rates, so
+    they need a common baseline. Thread-safe; read() never raises."""
+
+    _RESCAN = 60.0  # look for added or removed cards this often
+    _CACHE = 1.5    # the sampler and the recorder may ask back to back
+
+    def __init__(self, clock=None, sysfs="/sys/class/drm", proc="/proc",
+                 dev="/dev/dri"):
+        self._clock = clock or time.monotonic
+        self._sysfs, self._proc, self._dev = sysfs, proc, dev
+        self._lock = threading.Lock()
+        self._result = None
+        self._read_at = 0.0
+        self._cards = []
+        self._cards_at = None
+        self._clients = {}   # (pdev, client id) -> engines at the last read
+        self._counters = {}  # sysfs counter file -> value at the last read
+        self._failed = False
+
+    def read(self):
+        """(gpus, {pid: MiB}, {pid: usage %}); gpus in the /snapshot shape,
+        cards before integrated GPUs, in a fixed order."""
+        with self._lock:
+            now = self._clock()
+            if self._result is not None and now - self._read_at < self._CACHE:
+                return self._result
+            try:
+                self._result = self._read(now, now - self._read_at)
+            except Exception as e:  # a driver quirk must not stop the sampler
+                if not self._failed:
+                    self._failed = True
+                    log(f"AMD/Intel GPU read failed ({e!r}); those GPUs are left out")
+                self._result = ([], {}, {})
+            self._read_at = now
+            return self._result
+
+    def _find_cards(self):
+        cards = []
+        known = {c["pdev"]: c["vram"] for c in self._cards}
+        try:
+            names = sorted(os.listdir(self._sysfs))
+        except OSError:
+            return cards
+        for name in names:
+            if not re.fullmatch(r"card\d+", name):
+                continue  # "card0-DP-1" is a connector
+            card = os.path.join(self._sysfs, name)
+            dev = os.path.join(card, "device")
+            vendor = _read_num(os.path.join(dev, "vendor"), 16)
+            if vendor not in _DRM_VENDORS:
+                continue
+            device = _read_num(os.path.join(dev, "device"), 16) or 0
+            pdev = os.path.basename(os.path.realpath(dev))
+            driver = os.path.basename(os.path.realpath(os.path.join(dev, "driver")))
+            hwmon = next(iter(sorted(glob.glob(os.path.join(dev, "hwmon", "hwmon*")))), None)
+            title = (_read_file(os.path.join(dev, "product_name")) or "").strip()
+            if vendor == 0x1002:
+                title = title or _amdgpu_ids_name(
+                    device, _read_num(os.path.join(dev, "revision"), 16) or 0)
+                integrated = hwmon is not None and (_read_file(
+                    os.path.join(hwmon, "in1_label")) or "").strip() == "vddnb"
+            else:
+                integrated = pdev.split(":")[-2:-1] == ["00"]  # always 00:02.0
+            cards.append({
+                "card": card, "dev": dev, "pdev": pdev, "driver": driver,
+                "amd": vendor == 0x1002, "integrated": integrated,
+                "hwmon": hwmon, "vram": known.get(pdev),
+                "name": (title or _pci_ids_name(vendor, device)
+                         or f"{_DRM_VENDORS[vendor]} GPU"),
+            })
+        cards.sort(key=lambda c: (c["integrated"], c["pdev"]))
+        return cards
+
+    def _scan_clients(self):
+        """{(pdev, client id): (pid, engines, memory)} over every process this
+        user may read. A client shared by several fds or processes counts once."""
+        clients = {}
+        try:
+            pids = [p for p in os.listdir(self._proc) if p.isdigit()]
+        except OSError:
+            return clients
+        for pid in pids:
+            fds = os.path.join(self._proc, pid, "fd")
+            try:
+                names = os.listdir(fds)
+            except OSError:
+                continue  # another user's process, or it just exited
+            for fd in names:
+                try:
+                    if not os.readlink(os.path.join(fds, fd)).startswith("/dev/dri/"):
+                        continue
+                except OSError:
+                    continue
+                info = _parse_drm_fdinfo(
+                    _read_file(os.path.join(self._proc, pid, "fdinfo", fd)) or "")
+                if info is not None:
+                    clients.setdefault(info[:2], (int(pid), info[2], info[3]))
+        return clients
+
+    def _counter_delta(self, path):
+        """Growth of a sysfs counter since the last read; None the first time
+        and when it went backwards (reset or wrap)."""
+        cur = _read_num(path)
+        prev = self._counters.get(path)
+        if cur is None:
+            self._counters.pop(path, None)
+            return None
+        self._counters[path] = cur
+        return cur - prev if prev is not None and cur >= prev else None
+
+    def _awake_percent(self, card, elapsed):
+        """Share of time the busiest Intel GT was out of its idle state."""
+        paths = (glob.glob(os.path.join(card["dev"], "tile*", "gt*", "gtidle",
+                                        "idle_residency_ms"))
+                 or glob.glob(os.path.join(card["card"], "gt", "gt*",
+                                           "rc6_residency_ms"))
+                 or glob.glob(os.path.join(card["card"], "power",
+                                           "rc6_residency_ms")))
+        idle = [d for d in (self._counter_delta(p) for p in paths) if d is not None]
+        if not idle or elapsed <= 0:
+            return None
+        return 100.0 * (1.0 - min(idle) / (elapsed * 1000.0))
+
+    @staticmethod
+    def _temperature(hwmon):
+        """The chip's own sensor: "edge" (AMD) or "pkg" (Intel), else the first
+        one; never the memory sensors that may sit next to it."""
+        found = []
+        for path in glob.glob(os.path.join(hwmon, "temp*_input")):
+            t = _millidegrees(path)
+            if t is not None:
+                label = (_read_file(path[:-len("input")] + "label") or "").strip()
+                index = int(re.sub(r"\D", "", os.path.basename(path)) or 0)
+                found.append((label not in ("edge", "pkg"), index, t))
+        return min(found)[2] if found else None
+
+    def _power(self, card, elapsed):
+        if card["integrated"]:
+            return None
+        for name in ("power1_average", "power1_input"):
+            microwatts = _read_num(os.path.join(card["hwmon"], name))
+            if microwatts is not None:
+                return round(microwatts / 1e6, 1)
+        for name in ("energy1_input", "energy2_input"):
+            path = os.path.join(card["hwmon"], name)
+            if os.path.exists(path):
+                microjoules = self._counter_delta(path)
+                if microjoules is None or elapsed <= 0:
+                    return None
+                return round(microjoules / 1e6 / elapsed, 1)
+        return None
+
+    def _read(self, now, elapsed):
+        if self._cards_at is None or now - self._cards_at >= self._RESCAN:
+            self._cards, self._cards_at = self._find_cards(), now
+        if not self._cards:
+            return [], {}, {}
+
+        clients = self._scan_clients()
+        engines = {}   # pdev -> {engine: usage %}
+        by_pid = {}    # (pid, pdev, engine) -> usage %
+        on_card = {}   # pdev -> bytes of card memory in use
+        proc_mem, proc_util = {}, {}
+        for key, (pid, eng, memory) in clients.items():
+            before = self._clients.get(key, {})
+            for name, (busy, total, capacity) in eng.items():
+                if name not in before:
+                    continue
+                spent = busy - before[name][0]
+                window = (elapsed * 1e9 if total is None
+                          else total - (before[name][1] or 0))
+                pct = (100.0 * spent / window / capacity
+                       if spent > 0 and window > 0 else 0.0)
+                card = engines.setdefault(key[0], {})
+                card[name] = card.get(name, 0.0) + pct
+                slot = (pid, key[0], name)
+                by_pid[slot] = by_pid.get(slot, 0.0) + pct
+            for region, size in memory.items():
+                if region.startswith(("vram", "local")):
+                    on_card[key[0]] = on_card.get(key[0], 0) + size
+                if region != "cpu" and not region.startswith("stolen"):
+                    proc_mem[pid] = proc_mem.get(pid, 0.0) + size / 1048576.0
+        self._clients = {k: v[1] for k, v in clients.items()}
+        for (pid, _pdev, _name), pct in by_pid.items():
+            proc_util[pid] = max(proc_util.get(pid, 0.0), pct)
+
+        gpus = []
+        for card in self._cards:
+            gpu = self._read_card(card, elapsed, engines.get(card["pdev"]),
+                                  on_card.get(card["pdev"], 0))
+            if gpu is not None:
+                gpus.append(gpu)
+        return gpus, proc_mem, proc_util
+
+    def _read_card(self, card, elapsed, engines, client_vram):
+        asleep = (_read_file(os.path.join(card["dev"], "power", "runtime_status"))
+                  or "").strip() == "suspended"
+        used = temp = power = None
+        if card["amd"]:
+            card["vram"] = _read_num(os.path.join(card["dev"], "mem_info_vram_total"))
+        elif card["vram"] is None and not asleep:
+            node = glob.glob(os.path.join(card["dev"], "drm", "renderD*"))
+            card["vram"] = (_intel_vram_total(
+                os.path.join(self._dev, os.path.basename(node[0])), card["driver"])
+                if node and not card["integrated"] else 0)
+        if asleep:
+            usage = 0.0
+        else:
+            awake = None if card["amd"] else self._awake_percent(card, elapsed)
+            usage = (_read_num(os.path.join(card["dev"], "gpu_busy_percent"))
+                     if card["amd"] else None)
+            if usage is None and engines:
+                usage = max(engines.values())
+            if usage is None:
+                usage = awake
+            used = (_read_num(os.path.join(card["dev"], "mem_info_vram_used"))
+                    if card["amd"] else client_vram)
+            if card["hwmon"]:
+                temp = self._temperature(card["hwmon"])
+                power = self._power(card, elapsed)
+        if usage is None:
+            return None  # no reading (yet) is not 0 %
+        total = card["vram"] or 0
+        return {
+            "usage": round(min(100.0, max(0.0, float(usage))), 1),
+            "temperature": temp,
+            "memoryUsedGB": round(min(used or 0, total) / _GIB, 2),
+            "memoryTotalGB": round(total / _GIB, 2),
+            "name": card["name"],
+            "powerW": power,
+            "throttleReasons": None,
+        }
+
+
 class Sampler(threading.Thread):
     """1 Hz collector; caches the latest snapshot for HTTP handlers.
 
     Pure-stdlib collection: /proc/stat, /proc/meminfo, /proc/net/dev,
     /proc/diskstats, /proc/<pid>/{stat,statm,cmdline}, /sys hwmon + thermal
-    zones, and nvidia-smi (cached, 2 s) when an NVIDIA GPU is present.
+    zones, nvidia-smi (cached, 2 s) when an NVIDIA GPU is present, and
+    DrmGpus for AMD and Intel ones.
     A full collect costs a few ms on a ~300-process box — far cheaper than
     the Windows agent's psutil+PDH chain — so the period discipline below
     keeps the live cadence exact without back-to-back collects.
@@ -1005,7 +1427,10 @@ class Sampler(threading.Thread):
         self._last_net = _net_counters()
         self._last_disk = _disk_counters()
         self._last_tick = time.monotonic()
-        self._gpu = None
+        self._gpus = []               # every GPU, NVIDIA first, then DrmGpus
+        self._gpu = None              # the main one: _gpus[0]
+        self._nvidia = []             # the NVIDIA part of _gpus
+        self._drm = DrmGpus(clock)    # AMD + Intel; shared with the recorder
         self._last_gpu_poll = 0.0
         self._gpu_proc_mem = {}       # pid -> MiB (nvidia-smi compute apps)
         self._gpu_proc_util = {}      # pid -> util % (nvidia-smi pmon)
@@ -1078,15 +1503,22 @@ class Sampler(threading.Thread):
             self.snapshot = self._collect()
             self._last_collect_mono = time.monotonic()
 
-    # ---- GPU via nvidia-smi (polled every ~2 s, cached) ----
-    # Same query as the Windows agent: it works verbatim on Linux, including
-    # WSL2 GPU passthrough. Strict 5-field parse — any unparseable field
-    # degrades the whole gpu object to null (identical wire behaviour to
-    # the Windows agent).
+    # ---- GPUs (polled every ~2 s, cached) ----
     def _poll_gpu(self, now: float) -> None:
+        """Refresh _gpus / _gpu. The first entry is the main GPU: the one the
+        "gpu" key carries for clients that predate "gpus"."""
         if now - self._last_gpu_poll < 2.0:
             return
         self._last_gpu_poll = now
+        self._nvidia = self._poll_nvidia(now)
+        self._gpus = self._nvidia + self._drm.read()[0]
+        self._gpu = self._gpus[0] if self._gpus else None
+
+    # Same query as the Windows agent: it works verbatim on Linux, including
+    # WSL2 GPU passthrough. nvidia-smi prints one row per card, always in the
+    # same order.
+    def _poll_nvidia(self, now: float) -> list:
+        """Every NVIDIA GPU; [] when there is none or the driver hangs."""
         # r23-B1: a hung driver must not cost a 6 s spawn every cycle.
         # r25-B2: the main query gets its OWN deadline field in the
         # sampler clock domain — sharing _smi_backoff_until with extras
@@ -1094,43 +1526,32 @@ class Sampler(threading.Thread):
         # for ~56 years (monotonic never reaches wall+30).
         if (self._gpu_main_backoff_until is not None
                 and now < self._gpu_main_backoff_until):
-            self._gpu = None  # r25-Q3 rule: gated => never the old dict
-            return
+            return []  # r25-Q3 rule: gated => never the old readings
         status, out, _err = _gpu_spawn(_GPU_QUERY_FIELDS, _GPU_MAIN_TIMEOUT,
                                        self._clock)
         if status == "timeout":
-            # Hung driver (or wedge latch): back off, drop the gpu object.
+            # Hung driver (or wedge latch): back off, drop the readings.
             self._gpu_main_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-            self._gpu = None
-            return
+            return []
         if status != "ok":
             # r24 semantics (1:1 mirror of the Windows repo): an error
-            # result nulls _gpu instead of keeping the last good
-            # snapshot stale — a driver hiccup shows "gpu unavailable",
+            # result drops the cards instead of keeping the last good
+            # readings stale — a driver hiccup shows "gpu unavailable",
             # not old numbers.
-            self._gpu = None
-            return
-        try:
-            row = out.strip().splitlines()[0]
-            name, temp, util, m_used, m_total = [s.strip() for s in row.split(",")]
-            self._gpu = {
-                "usage": float(util),
-                "temperature": float(temp),
-                "memoryUsedGB": round(float(m_used) / 1024.0, 2),
-                "memoryTotalGB": round(float(m_total) / 1024.0, 2),
-                "name": name,
-            }
-        except (ValueError, IndexError):
-            self._gpu = None  # malformed row
-            return
+            return []
+        rows = _parse_nvidia_rows(out)
+        if not any(rows):
+            return []
         # Power-user extras: tolerant power.draw + throttle bitmask. A
         # SEPARATE query on purpose — the strict 5-field parse above must
         # not degrade on old drivers missing clocks_event_reasons. Both
         # fields degrade independently to null.
-        power_w, throttle = self._poll_gpu_extras()
-        if self._gpu is not None:
-            self._gpu["powerW"] = power_w
-            self._gpu["throttleReasons"] = throttle
+        extras = self._poll_gpu_extras()
+        for i, gpu in enumerate(rows):
+            if gpu is not None:
+                gpu["powerW"], gpu["throttleReasons"] = (
+                    extras[i] if i < len(extras) else (None, None))
+        return [gpu for gpu in rows if gpu is not None]
 
     _SMI_EXTRAS_BACKOFF = 30.0  # seconds; r18: a hung driver must not cost
                                 # an extras timeout every cycle
@@ -1148,16 +1569,22 @@ class Sampler(threading.Thread):
         lock out throttle data for the whole run."""
         return bool(err) and "is not a valid field" in err.lower()
 
-    def _parse_extras_line(self, out):
-        """(power_w, throttle) from the first CSV line of an ok query
-        (r19: the parts parsing was duplicated across the settle paths)."""
-        parts = [s.strip() for s in out.strip().splitlines()[0].split(",")]
-        power_w = self._power_value(parts[0]) if parts else None
-        throttle = _parse_throttle_reasons(parts[1]) if len(parts) >= 2 else None
-        return power_w, throttle
+    def _parse_extras(self, out):
+        """[(power_w, throttle)], one per card, from an ok query. Without a
+        second column (the power-only query) throttle is None."""
+        rows = [[s.strip() for s in line.split(",")]
+                for line in out.strip().splitlines()]
+        if rows and all(r[0].startswith("[") for r in rows):
+            # A bracket placeholder ("[N/A]", "[Not Supported]", ...) on every
+            # card: power is unsupported here, so stop retrying it.
+            self._gpu_power_unsupported = True
+        return [(self._power_value(r[0]),
+                 _parse_throttle_reasons(r[1]) if len(r) >= 2 else None)
+                for r in rows]
 
     def _poll_gpu_extras(self):
-        """(powerW, throttleReasons) from tolerant nvidia-smi queries.
+        """[(powerW, throttleReasons)], one per card, from tolerant nvidia-smi
+        queries; [] when nothing can be read.
         Never raises; fields degrade to None independently. Runs inside
         the same 2 s gate as _poll_gpu. Subprocess timeout is 2 s.
         Spelling memory (_smi_style: None|modern|legacy|power_only, r18):
@@ -1167,14 +1594,13 @@ class Sampler(threading.Thread):
         seconds; ANY failing query (error or timeout) puts extras on the
         30 s backoff, so a dead driver (NVML version mismatch etc.) costs
         ~3 spawns per 30 s instead of 3 per cycle. Any bracket placeholder
-        in power.draw ("[N/A]", "[Not Supported]", ...) sets
-        _gpu_power_unsupported. Only the FIRST GPU is read — same scope as
-        the gpu object itself."""
-        power_w = throttle = None
+        in power.draw ("[N/A]", "[Not Supported]", ...) on every card sets
+        _gpu_power_unsupported."""
+        rows = []
         now = self._clock()
         if (self._smi_backoff_until is not None
                 and now < self._smi_backoff_until):
-            return None, None
+            return []
         style = self._smi_style
         if style == "power_only":
             if now - (self._power_only_set_at or 0.0) >= self._POWER_ONLY_REPROBE:
@@ -1188,14 +1614,14 @@ class Sampler(threading.Thread):
                 style = None  # r19-Q1b: re-probe the combined spellings
             else:
                 if self._gpu_power_unsupported:
-                    return None, None  # r21-A: [N/A] power — nothing to gain
+                    return []  # r21-A: [N/A] power — nothing to gain
                 status, out, _err = self._smi("power.draw")
                 if status == "timeout":
                     self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-                    return None, None
+                    return []
                 if status == "ok" and out:
-                    power_w = self._power_value(out.strip().splitlines()[0].strip())
-                return power_w, None
+                    rows = self._parse_extras(out)
+                return rows
         # r20-Q2a + r21-Q2: degraded mode — a probe phase that keeps failing
         # (a settled spelling, or undetermined discovery) drops to power-only
         # per cycle (1 spawn) and retries the probe phase every
@@ -1205,28 +1631,28 @@ class Sampler(threading.Thread):
         if (self._combined_fails >= 3
                 and now < (self._combined_retry_at or 0.0)):
             if self._gpu_power_unsupported:
-                return None, None  # r21-A: nothing useful to spawn
+                return []  # r21-A: nothing useful to spawn
             status, out, _err = self._smi("power.draw")
             if status == "timeout":
                 self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-                return None, None
+                return []
             if status == "ok" and out:
-                power_w = self._power_value(out.strip().splitlines()[0].strip())
+                rows = self._parse_extras(out)
             else:
                 self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-            return power_w, None
+            return rows
         legacy = style == "legacy"
         fields = ("power.draw,clocks_throttle_reasons.active" if legacy
                   else "power.draw,clocks_event_reasons.active")
         status, out, err = self._smi(fields)
         if status == "timeout":
             self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-            return None, None
+            return []
         if status == "ok":
             self._combined_fails = 0
             if style is None:
                 self._smi_style = "legacy" if legacy else "modern"
-            return self._parse_extras_line(out)
+            return self._parse_extras(out)
         # status == "error" (driver responsive; spelling wrong or driver busy):
         if style in ("modern", "legacy"):
             # r20-Q2a: count settled-spelling failures; after 3 in a row
@@ -1241,11 +1667,11 @@ class Sampler(threading.Thread):
             status, out, _err = self._smi("power.draw,clocks_throttle_reasons.active")
             if status == "timeout":
                 self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-                return None, None
+                return []
             if status == "ok":
                 self._smi_style = "legacy"
                 self._combined_fails = 0
-                return self._parse_extras_line(out)
+                return self._parse_extras(out)
             # r21-Q2: BOTH spellings failed (power may still work) — count
             # the discovery failure so path D degrades instead of spawning
             # 3x per cycle forever.
@@ -1258,9 +1684,9 @@ class Sampler(threading.Thread):
             status, out, _err = self._smi("power.draw")
             if status == "timeout":
                 self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-                return None, None
+                return []
             if status == "ok" and out:
-                power_w = self._power_value(out.strip().splitlines()[0].strip())
+                rows = self._parse_extras(out)
                 if self._smi_style is None and invalid and legacy_invalid:
                     # settle ONLY when BOTH spellings came back invalid-field
                     # (r22, reviewer Q1: modern-invalid + legacy-busy used to
@@ -1277,15 +1703,11 @@ class Sampler(threading.Thread):
             # power known unsupported AND combined unusable: stop re-probing
             # every cycle too (r19-Q1a)
             self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
-        return power_w, None
+        return rows
 
-    def _power_value(self, raw):
-        """power.draw field -> watts (1 dp), or None. Any bracket
-        placeholder ("[N/A]", "[Not Supported]", ...) marks the field
-        unsupported and stops future retries."""
-        if raw.startswith("["):
-            self._gpu_power_unsupported = True
-            return None
+    @staticmethod
+    def _power_value(raw):
+        """power.draw field -> watts (1 dp), or None ("[N/A]", garbage)."""
         try:
             return round(float(raw), 1)
         except ValueError:
@@ -1312,9 +1734,21 @@ class Sampler(threading.Thread):
     # degrade to null independently. PULSE_GPU_PROC=0 disables the extra
     # subprocesses entirely (lean mode) — the fields then stay null, which
     # the protocol explicitly allows.
+    # AMD and Intel processes come from DrmGpus' fdinfo scan instead.
     def _gpu_process_stats(self):
-        """({pid: GPU MiB}, {pid: utilization %}). Never raises."""
-        if self._gpu is None:
+        """({pid: GPU MiB}, {pid: utilization %}) across every GPU: memory
+        adds up, utilization is the busiest GPU's. Never raises."""
+        mem, util = (dict(d) for d in self._nvidia_process_stats())
+        _gpus, drm_mem, drm_util = self._drm.read()
+        for pid, val in drm_mem.items():
+            mem[pid] = mem.get(pid, 0.0) + val
+        for pid, val in drm_util.items():
+            util[pid] = max(util.get(pid, 0.0), val)
+        return mem, util
+
+    def _nvidia_process_stats(self):
+        """The NVIDIA part of _gpu_process_stats."""
+        if not self._nvidia:
             return {}, {}
         if os.environ.get("PULSE_GPU_PROC", "1") == "0":
             return {}, {}
@@ -1523,6 +1957,7 @@ class Sampler(threading.Thread):
                 "perCore": per_core,
             },
             "gpu": self._gpu,
+            "gpus": self._gpus,
             "memory": {
                 "usedGB": round((mem_total - mem_avail) / 1e9, 2),
                 "totalGB": round(mem_total / 1e9, 2),
@@ -1949,7 +2384,6 @@ class HistoryRecorder(threading.Thread):
         self._last_written_path = None
         self._stopped = threading.Event()
         self._next_prune = self._wall() + 3600.0
-        self._gpu = None
         self._gpu_absent = False
         self._gpu_absent_at = 0.0  # r25-Q4: re-arm the absent latch every 600 s
         self._gpu_history_fields = None  # r25-Q2: remembered 5-field fallback
@@ -2219,22 +2653,26 @@ class HistoryRecorder(threading.Thread):
             except OSError:
                 pass
 
-    # ---- GPU (spec: reuse the sampler's poll when <15 s old, else poll) ----
+    # ---- GPUs (spec: reuse the sampler's poll when <15 s old, else poll) ----
     def _gpu_snapshot(self):
+        """Every GPU, the main one first; [] when there is none."""
         sam = self.sampler
-        gpu = getattr(sam, "_gpu", None)
         # r25-B2: _last_gpu_poll is SAMPLER-CLOCK (monotonic) — the
         # freshness check must read the same domain.
-        if gpu is not None and (sam._clock()
+        if sam._gpus and (sam._clock()
                 - getattr(sam, "_last_gpu_poll", 0.0)) < HISTORY_INTERVAL:
-            return gpu
+            return sam._gpus
+        return self._nvidia_snapshot() + sam._drm.read()[0]
+
+    def _nvidia_snapshot(self):
+        """The recorder's own nvidia-smi poll: every NVIDIA GPU."""
         if self._gpu_absent:
             # r25-Q4: re-arm every 600 s — a driver installed mid-session
             # must reach history too (matches the sampler resolver's
             # negative-cache recheck window; a permanent latch would keep
             # history null forever while the sampler recovers).
             if time.monotonic() - self._gpu_absent_at < 600.0:
-                return None
+                return []
             self._gpu_absent = False
         # r23-B1: shared bounded spawn shape (same wedge latch as the
         # sampler) — the history thread must not wedge either.
@@ -2245,37 +2683,21 @@ class HistoryRecorder(threading.Thread):
         # 5 fields and remembers that.
         fields = self._gpu_history_fields or _GPU_HISTORY_FIELDS
         status, out, _err = _gpu_spawn(fields, _GPU_MAIN_TIMEOUT,
-                                       getattr(sam, "_clock", None))
+                                       getattr(self.sampler, "_clock", None))
         if status == "ok":
-            try:
-                row = out.strip().splitlines()[0]
-                parts = [s.strip() for s in row.split(",")]
-                name, temp, util, m_used, m_total = parts[:5]
-                self._gpu = {
-                    "usage": float(util),
-                    "temperature": float(temp),
-                    "memoryUsedGB": round(float(m_used) / 1024.0, 2),
-                    "memoryTotalGB": round(float(m_total) / 1024.0, 2),
-                    "name": name,
-                    "powerW": _parse_power_w(parts[5] if len(parts) > 5 else None),
-                }
-            except (ValueError, IndexError):
-                self._gpu = None
-        elif (status == "error" and _err
+            return [gpu for gpu in _parse_nvidia_rows(out) if gpu is not None]
+        if (status == "error" and _err
                 and "not a valid field" in _err
                 and self._gpu_history_fields is None):
             # r25-Q2 safety net: driver rejects power.draw — 5 fields
             # and remember it (never re-probe every tick).
             self._gpu_history_fields = _GPU_QUERY_FIELDS
-            self._gpu = None
-        else:
-            self._gpu = None
-            if not shutil.which("nvidia-smi"):
-                # nvidia-smi not on PATH at all: stop spawning every tick.
-                self._gpu_absent = True
-                self._gpu_absent_at = time.monotonic()
-                log("history: nvidia-smi not found; gpu* keys stay null")
-        return self._gpu
+        elif not shutil.which("nvidia-smi"):
+            # nvidia-smi not on PATH at all: stop spawning every tick.
+            self._gpu_absent = True
+            self._gpu_absent_at = time.monotonic()
+            log("history: nvidia-smi not found; no NVIDIA GPU is recorded")
+        return []
 
     # ---- one grid tick ----
     def _collect_light(self, now=None):
@@ -2351,7 +2773,8 @@ class HistoryRecorder(threading.Thread):
         dw, dw_reset = _dev_delta(prev_disk, disk_by, 1)
         mem_total, mem_avail = _mem_counters()
         swap_total, swap_free = _swap_counters()
-        gpu = self._gpu_snapshot()
+        gpus = self._gpu_snapshot()
+        gpu = gpus[0] if gpus else None
         # Monotonic writes (spec): never write t <= last t. A clock that
         # went backwards skips the tick and says so in the log.
         if self._last_t is not None and grid <= self._last_t:
@@ -2373,8 +2796,14 @@ class HistoryRecorder(threading.Thread):
             "t": _rfc3339(grid),
             "cpuUsage": _round_or_none(cpu_pct, 1),
             "cpuTemp": _finite_or_none(_cpu_temperature()),
-            "gpuUsage": _round_or_none(gpu["usage"], 1) if gpu else None,
-            "gpuTemp": _round_or_none(gpu["temperature"], 1) if gpu else None,
+            # Usage and temperature: the highest across all GPUs, so a job on
+            # the second card shows (and heat on any card counts). Memory and
+            # power stay the main GPU's.
+            "gpuUsage": _round_or_none(max(
+                (g["usage"] for g in gpus), default=None), 1),
+            "gpuTemp": _round_or_none(max(
+                (g["temperature"] for g in gpus
+                 if g["temperature"] is not None), default=None), 1),
             "gpuMemUsedGB": _finite_or_none(gpu["memoryUsedGB"]) if gpu else None,
             # power-user round: the snapshot's gpu.powerW (tolerant
             # power.draw parsing) now feeds this key; null when the GPU is

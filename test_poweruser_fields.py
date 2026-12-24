@@ -261,6 +261,13 @@ def _fresh_sampler():
     return s
 
 
+class _NoDrm:
+    """DrmGpus on a PC without an AMD or Intel GPU."""
+
+    def read(self):
+        return [], {}, {}
+
+
 def _run_cycle(s, fake):
     # r23-B1: the agent spawns nvidia-smi via Popen (bounded helper).
     real_popen = mod.subprocess.Popen
@@ -270,7 +277,8 @@ def _run_cycle(s, fake):
     real_wedge_logged = mod._gpu_wedge_logged
     mod.subprocess.Popen = fake
     try:
-        return s._poll_gpu_extras()
+        # One entry per card; these scenarios script a single card.
+        return (s._poll_gpu_extras() or [(None, None)])[0]
     finally:
         mod.subprocess.Popen = real_popen
         mod._gpu_wedge_until = real_wedge_until
@@ -425,6 +433,7 @@ s_w._gpu_power_unsupported = False
 s_w._combined_fails = 0
 s_w._combined_retry_at = None
 s_w._gpu = None
+s_w._drm = _NoDrm()
 s_w._last_gpu_poll = 0.0
 
 real_popen_w = mod.subprocess.Popen
@@ -549,6 +558,7 @@ for _site14 in _poll_sites14:
 # years. r25: one clock domain + a split deadline field.
 _t15 = [1000.0]
 s15 = mod.Sampler({}, clock=lambda: _t15[0])
+s15._drm = _NoDrm()
 state15 = {"main": 0, "extras": 0}
 check(hasattr(s15, "_gpu_main_backoff_until"),
       "r25-B2: Sampler init defines the main backoff field")
@@ -591,16 +601,17 @@ finally:
 # back to 5 fields and remembers that.
 class _Rec16:
     """Duck-typed HistoryRecorder for the unbound _gpu_snapshot call."""
+    _nvidia_snapshot = mod.HistoryRecorder._nvidia_snapshot
 
 
 sampler16 = mod.Sampler.__new__(mod.Sampler)
 sampler16._clock = _time.monotonic
-sampler16._gpu = None
+sampler16._gpus = []
+sampler16._drm = _NoDrm()
 sampler16._last_gpu_poll = 0.0
 
 rec16 = _Rec16()
 rec16.sampler = sampler16
-rec16._gpu = None
 rec16._gpu_absent = False
 rec16._gpu_absent_at = 0.0
 rec16._gpu_history_fields = None
@@ -623,21 +634,21 @@ def _fake_spawn16(fields, timeout, clock=None):
 
 mod._gpu_spawn = _fake_spawn16
 try:
-    mod.HistoryRecorder._gpu_snapshot(rec16)
-    check(rec16._gpu is not None and rec16._gpu.get("powerW") == 127.03,
+    gpus16 = mod.HistoryRecorder._gpu_snapshot(rec16)
+    check(len(gpus16) == 1 and gpus16[0].get("powerW") == 127.03,
           "r25-Q2: fallback query carries powerW")
     check(spawns16[0] == mod._GPU_HISTORY_FIELDS,
           "r25-Q2: fallback queries the 6-field set (5 + power.draw)")
-    mod.HistoryRecorder._gpu_snapshot(rec16)
-    check(rec16._gpu.get("powerW") is None,
+    gpus16 = mod.HistoryRecorder._gpu_snapshot(rec16)
+    check(gpus16[0]["powerW"] is None,
           "r25-Q2: [N/A] power parses to None (never 0, never raises)")
     mod.HistoryRecorder._gpu_snapshot(rec16)   # invalid-field -> remembered
     check(rec16._gpu_history_fields == mod._GPU_QUERY_FIELDS,
           "r25-Q2: driver rejecting power.draw -> remembered 5-field fallback")
-    mod.HistoryRecorder._gpu_snapshot(rec16)
+    gpus16 = mod.HistoryRecorder._gpu_snapshot(rec16)
     check(spawns16[3] == mod._GPU_QUERY_FIELDS,
           "r25-Q2: after fallback, spawns use the remembered 5-field set")
-    check(rec16._gpu is not None and rec16._gpu.get("powerW") is None,
+    check(len(gpus16) == 1 and gpus16[0].get("powerW") is None,
           "r25-Q2: 5-field fallback row: powerW null, other fields intact")
 finally:
     mod._gpu_spawn = real_spawn16
@@ -691,7 +702,6 @@ finally:
 # null forever while the sampler recovered within minutes).
 rec18 = _Rec16()
 rec18.sampler = sampler16
-rec18._gpu = None
 rec18._gpu_absent = True
 rec18._gpu_absent_at = _time.monotonic()   # fresh latch
 rec18._gpu_history_fields = None
@@ -720,7 +730,7 @@ finally:
 # process-stats cycle (reviewer pointer 7). Windows reads these via PDH
 # counters (no spawns), so this check exists only on Linux.
 s19 = mod.Sampler({}, clock=lambda: 5000.0)
-s19._gpu = {"usage": 1.0}                          # non-None: proceed
+s19._nvidia = [{"usage": 1.0}]                     # an NVIDIA card: proceed
 s19._gpu_main_backoff_until = _time.monotonic() + 30.0   # backoff ACTIVE
 s19._last_gpu_proc_poll = 0.0                      # interval long past
 spawns19 = []
@@ -734,13 +744,13 @@ def _fake_spawn19(argv, timeout, clock=None):
 
 mod._gpu_spawn_argv = _fake_spawn19
 try:
-    mem19, util19 = s19._gpu_process_stats()
+    mem19, util19 = s19._nvidia_process_stats()
     check(spawns19 == [],
           "r25 proc-stats gate: main backoff active -> no spawns")
     check(mem19 is s19._gpu_proc_mem,
           "r25 proc-stats gate: returns the cached dicts")
     s19._gpu_main_backoff_until = _time.monotonic() - 1.0   # expired
-    s19._gpu_process_stats()
+    s19._nvidia_process_stats()
     check(len(spawns19) == 2,
           "r25 proc-stats gate: spawns resume after the backoff expires")
 finally:
@@ -801,6 +811,7 @@ check(_calls21[0] == 2, "collect_now: collects again once age > 2 s")
 # and the no-GPU path (nvidia-smi absent) serves gpu: null cleanly.
 _t22 = [5000.0]
 _s22 = mod.Sampler({}, clock=lambda: _t22[0])
+_s22._drm = _NoDrm()
 _rows22 = ["NVIDIA GeForce RTX 4080, 48, 14, 15053, 16376\n",
            "NVIDIA GeForce RTX 4080, 48, 14, [N/A], 16376\n"]
 real_spawn22 = mod._gpu_spawn
@@ -829,9 +840,11 @@ real_popen22 = mod.subprocess.Popen
 mod.subprocess.Popen = _no_smi22  # every nvidia-smi spawn goes via Popen
 try:
     _s22b = mod.Sampler({})
+    _s22b._drm = _NoDrm()
     _snap22 = _s22b._collect()
     check("gpu" in _snap22 and _snap22["gpu"] is None,
           "no-GPU: /snapshot carries gpu: null (key present)")
+    check(_snap22.get("gpus") == [], "no-GPU: /snapshot carries an empty gpus list")
     import json as _json22
     check('"gpu": null' in _json22.dumps(_snap22), "no-GPU: snapshot serializes")
 finally:
