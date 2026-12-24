@@ -169,17 +169,17 @@ try:
     # 4. CLI --check-update prints status and exits 0
     _MockState.status = 200
     _MockState.body = json.dumps({
-        "tag_name": "v1.3.0",
+        "tag_name": "v99.0.0",
         "draft": False,
         "prerelease": False,
-        "html_url": "https://github.com/liamlharris/coregauge-linux/releases/tag/v1.3.0",
+        "html_url": "https://github.com/liamlharris/coregauge-linux/releases/tag/v99.0.0",
     }).encode("utf-8")
     proc = subprocess.run(
         [sys.executable, os.path.join(REPO_ROOT, "agent.py"), "--check-update"],
         capture_output=True, text=True, timeout=5,
     )
     check("--check-update exits 0 and reports update",
-          proc.returncode == 0 and "1.3.0" in proc.stdout)
+          proc.returncode == 0 and "99.0.0" in proc.stdout)
 
     _MockState.status = 404
     proc_err = subprocess.run(
@@ -191,14 +191,14 @@ try:
     # 5. GUI pulse_core reuse + 24h cadence persistence
     _MockState.status = 200
     _MockState.body = json.dumps({
-        "tag_name": "v1.4.0",
+        "tag_name": "v99.0.0",
         "draft": False,
         "prerelease": False,
-        "html_url": "https://github.com/liamlharris/coregauge-linux/releases/tag/v1.4.0",
+        "html_url": "https://github.com/liamlharris/coregauge-linux/releases/tag/v99.0.0",
     }).encode("utf-8")
     gui_res = core.check_for_update(timeout=2.0)
     check("pulse_core.check_for_update delegates to agent",
-          gui_res is not None and gui_res["version"] == "1.4.0")
+          gui_res is not None and gui_res["version"] == "99.0.0")
 
     cfg = core.load_config()
     check("fresh config is due for update check", core.is_update_check_due(cfg, now=100000.0))
