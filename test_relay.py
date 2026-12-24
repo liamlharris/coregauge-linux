@@ -23,7 +23,7 @@ class FakeRelay:
         self.dt_calls = []
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
-        self.cv = threading.Condition(); self.replies = {}
+        self.cv = threading.Condition(); self.replies = {}; self.events = []
         threading.Thread(target=self._accept, daemon=True).start()
     def _accept(self):
         while True:
@@ -68,6 +68,7 @@ class FakeRelay:
                 if op == 9: A._ws_send(c, 10, d, mask=False)
                 elif op == 1:
                     r = json.loads(d)
+                    if r.get("type") == "event": self.events.append(r); continue
                     with self.cv: self.replies[r["id"]] = r; self.cv.notify_all()
         except (OSError, ConnectionError, ValueError): pass
     def call(self, method, path, headers=None, body=""):
@@ -115,6 +116,7 @@ try:
     check("secret file is 0600", oct(os.stat(os.path.join(tmp, "relay_secret.json")).st_mode & 0o777) == "0o600")
     h1 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
     check("relay enabled: /health advertises relay.connected=true", h1.get("relay", {}).get("connected") is True, h1)
+    check("relay enabled: /health features say the PC reports alerts", h1["features"] == ["history", "alertEvents"], h1)
     r = fr.call("GET", "/snapshot?limit=5", {"X-Pulse-Token": TOK})
     check("snapshot via relay -> 200 real snapshot", r["status"] == 200 and "cpu" in json.loads(r["body"]), r)
     r = fr.call("GET", "/snapshot", {"X-Pulse-Token": "wrong"})
@@ -195,6 +197,27 @@ try:
     ok = fr.wait_conns(c0 + 1); rc.stop(); rc.join(5)
     check("unknown agent -> re-register once with tokenProof -> connected",
           ok and fr.registers == r0 + 1 and fr.proof == hashlib.sha256(TOK.encode()).hexdigest(), (fr.registers, fr.proof))
+    # --- alert events: only for Premium, kept until the relay acks ---------
+    stale_secret(); fr.events.clear(); c0 = fr.conns
+    rc = A.RelayClient(cfg, "agent-events"); rc.start(); fr.wait_conns(c0 + 1)
+    def tell(o): A._ws_send(fr.sock, 1, json.dumps(o).encode(), mask=False)
+    def got_events(n, t=5):
+        end = time.time() + t
+        while time.time() < end and len(fr.events) < n: time.sleep(0.05)
+        return list(fr.events)
+    PREMIUM = {"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None}
+    ev = {"event": "job", "at": A._rfc3339(time.time()), "part": "gpu", "seconds": 900, "usage": 91.5}
+    rc.notify(ev); time.sleep(0.5)
+    check("no Premium -> the relay hears nothing", fr.events == [], fr.events)
+    tell(PREMIUM)
+    check("Premium -> the waiting event is sent as one frame", got_events(1) == [{"type": "event", **ev}], fr.events)
+    fr.drop(); fr.wait_conns(c0 + 2); time.sleep(0.2); tell(PREMIUM)
+    check("no ack -> sent again after the reconnect", got_events(2)[1:] == [{"type": "event", **ev}], fr.events)
+    tell({"type": "eventAck", "event": "job", "at": "another"}); time.sleep(0.2)
+    check("an ack for another event changes nothing", rc._events == {"job": ev}, rc._events)
+    tell({"type": "eventAck", "event": "job", "at": ev["at"]}); time.sleep(0.2)
+    check("acked -> forgotten", rc._events == {}, rc._events)
+    rc.stop(); rc.join(5)
     stale_secret(); fr.reject_all = True; logs.clear()
     rc = A.RelayClient(cfg, "agent-r5c"); rc.start(); rc.join(15)
     check("always-401 -> thread exits after 5 with one log line", not rc.is_alive() and

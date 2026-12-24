@@ -1745,6 +1745,161 @@ def _load_agent_id() -> str:
     return aid
 
 
+# ---- Smart Alerts (PROTOCOL.md "Alert events") ----
+# The limits are the app's own (SmartAlerts.swift). The PC checks too, because
+# iOS decides when a closed app may.
+HEAT_LIMIT = 80.0       # degrees C, for 2 minutes
+MEMORY_LIMIT = 95.0     # %, for 2 minutes
+CPU_LIMIT = 90.0        # %, for 10 minutes
+FREE_DISK_LIMIT = 10.0  # % free on the system drive
+ALERT_REPEAT_S = 600    # reported again this often while it lasts
+# Not acked by the relay for this long = dropped. The others are repeated.
+ALERT_KEEP_S = {"job": 6 * 3600, "restart": 24 * 3600}
+JOB_MIN_S = 600       # shorter work is not a job
+JOB_QUIET_S = 180     # this long quiet = over
+JOB_LULL_S = 900      # this long without real load = over, even if not quiet
+JOB_GAP_S = 120       # this long without a sample = unknown, start again
+JOB_QUIET_PCT = 15.0
+
+
+class _PartWatch:
+    """The load of one part. A job starts when 10 minutes average `busy` % or
+    more. It is over when 3 minutes average under 15 %, or under a third of
+    what the job used: a PC with a video playing never gets near 0."""
+
+    def __init__(self, busy: float):
+        self.busy = busy
+        self.reset()
+
+    def reset(self) -> None:
+        self.recent = deque()        # (t, pct), the last JOB_MIN_S
+        self.start = self.end = None  # first and last busy sample of the job
+        self._sum = self._n = 0
+        self.usage = 0.0             # average from start to end
+
+    def _mean(self, seconds: float):
+        """None while the samples cover less than 80 % of `seconds`."""
+        last = self.recent[-1][0]
+        window = [(t, p) for t, p in self.recent if t >= last - seconds]
+        if last - window[0][0] < seconds * 0.8:
+            return None
+        return sum(p for _, p in window) / len(window)
+
+    def _add(self, t: float, pct: float) -> None:
+        self._sum += pct
+        self._n += 1
+        if pct >= self.busy:
+            self.end, self.usage = t, self._sum / self._n
+
+    def step(self, t: float, pct):
+        """Feed one sample. Returns (start, end, usage) when a job is over."""
+        if pct is None:
+            return None  # no reading is not idle
+        if self.recent and not 0 < t - self.recent[-1][0] <= JOB_GAP_S:
+            self.reset()
+        self.recent.append((t, pct))
+        while self.recent[0][0] < t - JOB_MIN_S:
+            self.recent.popleft()
+        if self.start is None:
+            mean = self._mean(JOB_MIN_S)
+            if mean is None or mean < self.busy:
+                return None
+            for at, p in self.recent:
+                if self.start is None and p >= self.busy:
+                    self.start = at
+                if self.start is not None:
+                    self._add(at, p)
+        else:
+            self._add(t, pct)
+        quiet = self._mean(JOB_QUIET_S)
+        if quiet is None or (quiet >= max(JOB_QUIET_PCT, self.usage / 3)
+                             and t - self.end < JOB_LULL_S):
+            return None
+        job = (self.start, self.end, self.usage)
+        self.reset()
+        return job
+
+
+class JobWatch:
+    """Notices when a long GPU or CPU job (a render, a training run, a local
+    LLM) has ended, from the 15 s history samples. A job that uses both is
+    reported once, as the GPU's."""
+
+    def __init__(self):
+        self.gpu = _PartWatch(30.0)
+        self.cpu = _PartWatch(50.0)  # a desktop in use keeps a CPU busier
+
+    def feed(self, sample: dict):
+        """One history sample. Returns a "job" event when a job is over."""
+        t = _parse_rfc3339(sample.get("t", ""))
+        if t is None:
+            return None
+        part, job = "gpu", self.gpu.step(t, sample.get("gpuUsage"))
+        if job:
+            self.cpu.reset()
+        else:
+            part, job = "cpu", self.cpu.step(t, sample.get("cpuUsage"))
+            if self.gpu.start is not None:
+                return None  # the GPU is still at it
+        if not job:
+            return None
+        start, end, usage = job
+        seconds = end - start + HISTORY_INTERVAL  # t is the END of its window
+        if seconds < JOB_MIN_S:
+            return None
+        return {"event": "job", "at": _rfc3339(end), "part": part,
+                "seconds": int(seconds), "usage": round(usage, 1)}
+
+
+def _lasting(samples, key: str, seconds: float):
+    """The average of `key` over the last `seconds`, or None when the samples
+    don't cover that long: a spike is not an alert."""
+    newest, values = None, []
+    for s in reversed(samples):
+        t = _parse_rfc3339(s["t"])
+        newest = newest or t
+        if t < newest - seconds:
+            break
+        if s.get(key) is not None:
+            values.append((t, s[key]))
+    if len(values) < 3 or newest - values[-1][0] < seconds * 0.8:
+        return None
+    return sum(v for _, v in values) / len(values)
+
+
+def smart_alerts(samples, mem_total_gb: float, disk, processes) -> list:
+    """The events for what is wrong right now. `disk` is (used, total) in GB,
+    `processes` the snapshot's list."""
+    at, found = samples[-1]["t"], []
+
+    def add(event, **values):
+        found.append({"event": event, "at": at, **values})
+
+    hot = {}
+    for key in ("cpuTemp", "gpuTemp"):
+        value = _lasting(samples, key, 120)
+        if value is not None and value > HEAT_LIMIT:
+            hot[key] = round(value, 1)
+    if hot:
+        add("heat", **hot)
+    used = _lasting(samples, "memUsedGB", 120)
+    if used is not None and mem_total_gb > 0 and used / mem_total_gb * 100 >= MEMORY_LIMIT:
+        top = max((p for p in processes if not p["isSystem"]),
+                  key=lambda p: p["memoryMB"], default=None)
+        add("memory", usedGB=round(used, 1), totalGB=round(mem_total_gb, 1),
+            **({"app": top["name"], "appMB": top["memoryMB"]} if top else {}))
+    cpu = _lasting(samples, "cpuUsage", 600)
+    if cpu is not None and cpu >= CPU_LIMIT:
+        top = max(processes, key=lambda p: p["cpuUsage"], default=None)
+        add("cpu", **({"app": top["name"]} if top else {}))
+    disk_used, disk_total = disk
+    if 0 < disk_used <= disk_total:  # an unreadable drive is 0 of 0
+        free = disk_total - disk_used
+        if free / disk_total * 100 < FREE_DISK_LIMIT:
+            add("disk", freeGB=round(free, 1), totalGB=round(disk_total, 1))
+    return found
+
+
 class HistoryRecorder(threading.Thread):
     """Dedicated 15 s-grid recorder with its OWN counter baselines.
 
@@ -1800,6 +1955,11 @@ class HistoryRecorder(threading.Thread):
         self._gpu_history_fields = None  # r25-Q2: remembered 5-field fallback
         self._clock_behind_logged = False  # round-7 P7: log once per episode
         self._tick_error = None            # last _tick_once failure (run logging)
+        # Smart Alerts: called with every event, must not block (RelayClient.notify)
+        self.on_event = None
+        self._jobs = JobWatch()
+        self._restart = None               # the "restart" event, until it is reported
+        self._reported = {}                # event -> when (mono) it was last reported
 
     def _set_baselines(self, cpu, net_by, disk_by, grid, mono_now):
         """Advance EVERY baseline together (amendment 1): each skip path
@@ -2247,16 +2407,78 @@ class HistoryRecorder(threading.Thread):
                 with self._lock:
                     line = self._memorize_sample(sample)
                 self._persist_sample(sample, line)
+                self._watch(sample)
             self._last_tick_mono = self._mono()  # completed-tick stamp
             return True
         except Exception as e:  # the recorder thread must survive any tick
             self._tick_error = e
             return False
 
+    # ---- Smart Alerts ----
+    def _watch(self, sample: dict) -> None:
+        """Report what this sample means (PROTOCOL.md "Alert events")."""
+        try:
+            events = [self._jobs.feed(sample)]
+            if self.on_event is None:
+                return
+            snap = self.sampler.snapshot if self.sampler.snapshot_age() < 120 else None
+            events += [self._restart] + smart_alerts(
+                self.samples, _mem_counters()[0] / 1e9,
+                (snap["disk"]["usedGB"], snap["disk"]["totalGB"]) if snap else (0, 0),
+                snap["processes"] if snap else [])
+            self._restart = None
+            for event in filter(None, events):
+                kind, now = event["event"], self._mono()
+                last = self._reported.get(kind)
+                if kind == "job" or last is None or now - last >= ALERT_REPEAT_S:
+                    self._reported[kind] = now
+                    if kind == "job" or last is None or now - last > 2 * ALERT_REPEAT_S:
+                        log(f"alert: {json.dumps(event)}")  # a repeat isn't news
+                    self.on_event(event)
+        except Exception as e:  # an alert must never stop the recording
+            log(f"alert check failed ({e})")
+
+    def _power_asked_path(self) -> str:
+        return os.path.join(self.dir, "power-asked")
+
+    def note_power(self, action: str) -> None:
+        """A restart that was asked for in the app is not an unexpected one."""
+        try:
+            if action == "cancel":
+                os.remove(self._power_asked_path())
+            else:
+                with open(self._power_asked_path(), "w"):
+                    pass  # its time is what counts
+        except OSError:
+            pass
+
+    def _boot_time(self) -> float:
+        uptime = _uptime_seconds()
+        return self._wall() - uptime if uptime > 0 else 0.0  # 0 = unreadable
+
+    def _find_restart(self):
+        """The event for a PC that was still recording shortly before it
+        started. Off overnight is not a restart."""
+        boot = self._boot_time()
+        if self._last_t is None or not boot - 600 < self._last_t < boot:
+            return None
+        try:
+            if abs(os.path.getmtime(self._power_asked_path()) - boot) < 1800:
+                return None
+        except OSError:
+            pass
+        return {"event": "restart", "at": _rfc3339(boot)}
+
     def run(self):
         if not self.enabled:
             return
         self._load_existing()
+        try:
+            for sample in self.samples:
+                self._jobs.feed(sample)  # a job from before an agent restart goes on
+            self._restart = self._find_restart()
+        except Exception as e:  # a damaged file must never stop the recording
+            log(f"alert check failed ({e})")
         log(f"history: recording every {HISTORY_INTERVAL}s (retention "
             f"{self.retention_s // 3600}h, {len(self.samples)} samples loaded)")
         fails = 0
@@ -2598,6 +2820,8 @@ class Handler(BaseHTTPRequestHandler):
                     }
             relay = getattr(self.server, "relay", None)
             if relay is not None:
+                if "features" in payload:
+                    payload["features"].append("alertEvents")
                 # Additive relay advertisement (PROTOCOL.md): the key is
                 # present only when relayEnabled — its absence is the
                 # client's cue that relay is off.
@@ -2838,6 +3062,9 @@ class Handler(BaseHTTPRequestHandler):
         action = body.get("action")
         if action not in ("shutdown", "restart", "cancel"):
             return self._send(400, {"error": "action must be shutdown|restart|cancel"})
+        history = getattr(self.server, "history", None)
+        if history is not None:
+            history.note_power(action)
         delay = int(cfg.get("powerDelaySeconds", 10))
         with _power_lock:
             return self._power_locked(action, delay)
@@ -3847,6 +4074,7 @@ class RelayClient(threading.Thread):
         # heard). Display only: the relay enforces entitlement, never us.
         self.entitlement = None
         self._last_logged_ent = None  # reconnects don't re-log an unchanged state
+        self._events = {}  # alert events by kind, until the relay acks them
 
     def _note_entitlement(self, fr):
         """Store a relay {"type":"entitlement"} push. Reset on every new
@@ -3861,6 +4089,28 @@ class RelayClient(threading.Thread):
             log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
                 + (f", expires {exp}" if exp else "") + ")")
         self.entitlement = new
+        self._send_events()
+
+    def notify(self, event):
+        """Send an alert event to the relay, which tells the paired phones
+        (PROTOCOL.md "Alert events"). The newest of each kind is kept, and sent
+        again after a reconnect, until the relay acks it."""
+        self._events[event["event"]] = event
+        threading.Thread(target=self._send_events, daemon=True).start()
+
+    def _send_events(self):
+        for kind, event in list(self._events.items()):
+            if time.time() - _parse_rfc3339(event["at"]) > ALERT_KEEP_S.get(kind, ALERT_REPEAT_S):
+                self._events.pop(kind, None)
+                continue
+            sock, ent = self._sock, self.entitlement
+            if sock is None or not (ent and ent["entitled"]):
+                continue  # sent when the relay says "entitled", which follows every connect
+            try:
+                with self._wlock:
+                    _ws_send(sock, 1, json.dumps({"type": "event", **event}).encode())
+            except OSError:
+                return  # sent again after the reconnect
 
     def stop(self):
         self._stop_ev.set()
@@ -3923,6 +4173,10 @@ class RelayClient(threading.Thread):
             fr = json.loads(raw)
             if isinstance(fr, dict) and fr.get("type") == "entitlement":
                 return self._note_entitlement(fr)  # relay push: no id, no reply
+            if isinstance(fr, dict) and fr.get("type") == "eventAck":
+                if self._events.get(fr.get("event"), {}).get("at") == fr.get("at"):
+                    self._events.pop(fr.get("event"), None)
+                return
             rid, method, path = fr["id"], fr["method"], fr["path"]
             if method not in ("GET", "POST") or not isinstance(path, str) or not path.startswith("/"):
                 raise ValueError("bad frame")
@@ -4255,6 +4509,7 @@ def main(argv=None):
         log("relay: to pair a phone run:  python3 agent.py --relay-pair")
         relay = RelayClient(config, agent_id)
         server.relay = relay  # /health advertises relay state via this
+        recorder.on_event = relay.notify
         relay.start()
     discovery = None
     if config.get("discoveryEnabled"):
