@@ -4,7 +4,7 @@
 
 # CoreGauge for Linux: monitor a PC or server and control it from another screen
 
-CoreGauge is a free, open source system monitor for Linux desktops and headless servers. It shows CPU and GPU temperature and load, VRAM, memory, disk, network and what is using them. From another computer on your network you can watch the same readings, end a process, or restart and shut down the machine. An iPhone app is in beta.
+CoreGauge is a free, open source system monitor for Linux desktops and headless servers. It shows CPU and GPU temperature and load, VRAM, memory, disk and network, and which programs use the most CPU, GPU and memory. From another computer on your network you can watch the same readings, end a process, or restart and shut down the machine. An iPhone app is in beta.
 
 The agent needs Python 3.9 or newer and nothing else: no pip packages, no Docker, no database. The desktop app is optional and uses GTK3.
 
@@ -14,7 +14,7 @@ cd coregauge-linux
 ./install.sh
 ```
 
-[Website](https://coregauge.app) · [Linux setup guide](https://coregauge.app/linux.html) · [Try the live demo](https://coregauge.app/demo.html) · [API docs](https://coregauge.app/docs.html) · [iPhone beta](https://coregauge.app/beta) · [CoreGauge for Windows](https://github.com/liamlharris/coregauge-win)
+[Website](https://coregauge.app) · [Linux setup guide](https://coregauge.app/linux.html) · [Try the live demo](https://coregauge.app/demo.html) · [API docs](https://coregauge.app/docs.html) · [iPhone app (beta)](https://coregauge.app/iphone.html) · [CoreGauge for Windows](https://github.com/liamlharris/coregauge-win)
 
 <p align="center">
   <img src="Assets/Screenshots/dashboard.png" alt="CoreGauge desktop app on Linux with CPU and GPU temperature, load, VRAM, memory, disk and network" width="400" />
@@ -25,7 +25,7 @@ cd coregauge-linux
 ## What you can do with it
 
 - **Watch a headless Linux server or homelab box.** The agent runs as a systemd user service and starts at boot. Connect from a Linux or Windows desktop.
-- **Keep an eye on a local AI machine.** GPU load, temperature and VRAM for every NVIDIA, AMD and Intel card, plus which process is using them. The agent keeps 48 hours of readings.
+- **Keep an eye on a local AI machine.** GPU load, temperature and VRAM for every NVIDIA, AMD and Intel card, plus which programs are using the GPU. The agent keeps 48 hours of readings.
 - **End a stuck process from another computer.** System processes are protected. The agent runs as your user, so it can end your processes and not those of other users.
 - **Restart or shut down remotely,** with a short countdown to cancel.
 - **Build on it.** Readings and controls are a small [HTTP/JSON API](PROTOCOL.md) with token authentication.
@@ -37,6 +37,19 @@ Monitoring and control on your own network are free, with no account and no ads.
 - **AMD and Intel GPUs:** support is new and was tested with simulated cards only. If yours reads wrong, please [open an issue](https://github.com/liamlharris/coregauge-linux/issues).
 - **Restart and shutdown follow your system's own rules.** On a server where nobody is signed in, most distributions refuse them to a normal user. CoreGauge then tells you so, and you can [allow it](#allow-restart-and-shutdown-on-a-server).
 - **Relay:** the agent keeps an encrypted connection to our relay so access from a phone away from home can work. Set `relayEnabled` to `false` in `config.json` to turn it off. The [privacy policy](https://coregauge.app/privacy.html) says what the relay stores.
+
+## Guides
+
+They cover the free and built-in ways too, not only CoreGauge.
+
+- [How to monitor a Linux server from your iPhone](https://coregauge.app/guides/monitor-linux-server-from-iphone.html)
+- [How to monitor a local AI PC from your phone](https://coregauge.app/guides/monitor-local-ai-pc-from-phone.html)
+- [What is using my VRAM?](https://coregauge.app/guides/what-is-using-my-vram.html)
+- [Add your PC's temperature to Home Assistant](https://coregauge.app/guides/pc-temperature-in-home-assistant.html)
+- [Check your Raspberry Pi temperature from your phone](https://coregauge.app/guides/raspberry-pi-temperature-on-phone.html)
+- [Check another PC's CPU and GPU temperature over the network](https://coregauge.app/guides/monitor-another-pc-temperature.html)
+
+[All guides](https://coregauge.app/guides/)
 
 Questions? See [support](https://coregauge.app/support.html). The rest of this page is the full reference.
 
