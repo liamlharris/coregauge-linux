@@ -588,6 +588,8 @@ class CoreGaugeUI:
         self.toast_box.set_valign(Gtk.Align.END)
         self.toast_box.set_margin_bottom(14)
         self.toast_lbl = Gtk.Label(label="")
+        self.toast_lbl.set_line_wrap(True)  # a reason from the agent can be long
+        self.toast_lbl.set_max_width_chars(44)
         self.toast_box.pack_start(self.toast_lbl, False, False, 0)
         self.toast_box.hide()
         self._overlay.add_overlay(self.toast_box)
@@ -2206,7 +2208,7 @@ class CoreGaugeUI:
         if self._toast_src:
             GLib.source_remove(self._toast_src)
         self._toast_src = GLib.timeout_add(
-            5000 if failed else 2600, self._toast_hide)
+            8000 if failed else 2600, self._toast_hide)
 
     def _toast_hide(self):
         self.toast_box.hide()

@@ -3479,13 +3479,16 @@ class Handler(BaseHTTPRequestHandler):
              (start_new_session — survives agent restarts; cancel kills the
              sleeper pid), then 'shutdown -c' for anything scheduled
              natively.
+        The fallback runs as this user, so systemd-logind is asked first
+        whether it would allow that (_power_refusal). A server where nobody
+        is signed in usually would not.
         Response shapes are IDENTICAL to the Windows agent: ok:true carries
         delaySeconds (0 for cancel-success); a non-zero exit is reported as
         ok:false with returncode+detail (HTTP 200 — 'reported, not
         crashed'); 500 only when the command could not run at all.
         Test hooks (defaults are the real binaries): PULSE_SHUTDOWN_BIN,
-        PULSE_SYSTEMD_RUN_BIN, PULSE_SYSTEMCTL_BIN — tests point them at
-        stubs so a real power action can never fire from a test run.
+        PULSE_SYSTEMD_RUN_BIN, PULSE_SYSTEMCTL_BIN, PULSE_BUSCTL_BIN — tests
+        point them at stubs so a real power action can never fire from a test run.
         """
         cfg = self.server.config
         if not cfg.get("enablePower", True):
@@ -3565,6 +3568,32 @@ class Handler(BaseHTTPRequestHandler):
                 failed = res
         return stopped, failed
 
+    @staticmethod
+    def _power_refusal(run, action: str):
+        """Ask logind whether this user may do it -> (its answer, reason to
+        show), or None if it may, or if logind can't be asked."""
+        method = "CanPowerOff" if action == "shutdown" else "CanReboot"
+        try:
+            res = run([os.environ.get("PULSE_BUSCTL_BIN", "busctl"), "call",
+                       "org.freedesktop.login1", "/org/freedesktop/login1",
+                       "org.freedesktop.login1.Manager", method])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        reply = re.fullmatch(r's "([a-z-]+)"', res.stdout.strip())
+        if res.returncode != 0 or reply is None or reply[1] == "yes":
+            return None
+        verb = "shut down" if action == "shutdown" else "restart"
+        if reply[1] == "challenge":
+            why = ("The system refused. That's normal when nobody is signed in "
+                   "directly at that PC. The README says how to allow it.")
+        elif "inhibit" in reply[1]:
+            why = "The system refused because another program is blocking it."
+        elif reply[1] == "na":
+            why = f"This system can't {verb}."
+        else:
+            why = "The system doesn't allow it for the user who runs CoreGauge."
+        return f"{method}={reply[1]}", why
+
     def _power_locked(self, action: str, delay: int):
         shutdown_bin = os.environ.get("PULSE_SHUTDOWN_BIN", "shutdown")
         systemd_run_bin = os.environ.get("PULSE_SYSTEMD_RUN_BIN", "systemd-run")
@@ -3638,8 +3667,19 @@ class Handler(BaseHTTPRequestHandler):
             detail = (res.stderr or res.stdout or "").strip()
         except (OSError, subprocess.SubprocessError) as e:
             detail = str(e)
+        refusal = self._power_refusal(_run, action)
+        if refusal is not None:
+            answer, why = refusal
+            log(f"AUDIT POWER {action} from {self._client_ip()}: REFUSED "
+                f"by the system, {answer} (systemd-run: {detail[:120]})")
+            history = getattr(self.server, "history", None)
+            if history is not None:
+                history.note_power("cancel")  # it was asked for but won't happen
+            return self._send(200, {"ok": False, "action": action,
+                                    "returncode": 1, "detail": why})
         # Fallback: detached sleeper (no systemd / systemd-run unavailable).
-        # It outlives this request, so a refused shutdown can only be logged.
+        # It outlives this request, so a shutdown refused later on can only be
+        # logged.
         try:
             try:
                 out = open(LOG_PATH, "ab")
