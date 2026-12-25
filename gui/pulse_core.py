@@ -76,6 +76,11 @@ def pair_code(host, port, token):
     return f"{val % 10000:04d}"
 
 
+def view_url(host, port, key):
+    """Link to the browser page. Browsers keep what follows # to themselves."""
+    return f"http://{host}:{port}/#k={key}"
+
+
 def format_pair_code(code):
     return " ".join(str(code))
 
@@ -410,6 +415,19 @@ class AgentClient:
     def relay_device_token(self, name="This PC (Linux app)"):
         """POST /relay/device-token: mint a relay deviceToken via the agent."""
         return self._request("POST", "/relay/device-token", {"name": name}, auth=True)
+
+    def view_key(self, renew=False):
+        """POST /view-link: the key for the view-only browser page. *renew*
+        makes a new one, which ends every link handed out before."""
+        try:
+            return str(self._request("POST", "/view-link", {"renew": bool(renew)}, auth=True)["key"])
+        except KeyError:
+            raise AgentError(200, "no key", "The agent sent no link") from None
+        except AgentError as exc:
+            if exc.code == 404:  # agent older than this app
+                raise AgentError(404, exc.message, "Update CoreGauge's agent first \u2014 this one "
+                                 "has no browser page yet") from exc
+            raise
 
 
 def validate_snapshot(snap):

@@ -16,12 +16,25 @@ its kill/power guards, and nothing else. Everything above the pipe
 
 ## LAN: X-Pulse-Token
 
-Every agent endpoint except `GET /health` requires the header
+Every agent endpoint except `GET /health` and the browser page requires the header
 `X-Pulse-Token: <token>`, compared in constant time; wrong or missing → 401
 plus an `AUDIT 401` line in `agent.log` with the client IP. The token is
 generated on first run (uuid4 hex), stored in `config.json` (chmod 600) and
 never logged. Kill/power gating (`enableKill`, `enablePower`, the system
 denylist, power delay) is enforced by the agent on every call — LAN or relay.
+
+## LAN: the browser page's view-only key
+
+`GET /` is a page that shows this PC's readings in a browser. Its link carries a
+separate random key (22 characters, `view_key.json`) that the page
+sends as `X-CoreGauge-View-Key`. The agent accepts it for `GET /snapshot` and
+`GET /history` and nothing else, and the relay tunnel doesn't pass it on. So
+someone with the link can see the readings and program names from the same
+network, and can't end a program or shut the PC down.
+
+The key is made the first time someone asks for a link in the app. Making a new
+link replaces it, and every older link stops working. `webViewer: false` in
+`config.json` turns the page and the key off.
 
 ## Agent registration (agentId + agentSecret)
 

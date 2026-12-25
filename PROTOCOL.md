@@ -6,7 +6,9 @@ network client.
 
 - **Base URL**: `http://<host-lan-ip>:8770` (e.g. `192.168.1.100`; port from `config.json`)
 - **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `config.json` (generated on first run). Never commit it.
+  Token lives in `config.json` (generated on first run). Never commit it. Two
+  exceptions belong to the [browser page](#browser-page-get-): `GET /` itself, and a
+  view-only key that opens `GET /snapshot` and `GET /history`.
 - **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown
@@ -410,6 +412,38 @@ the relay (`POST /agent/device-tokens`, agent-authed, same as `--relay-pair`).
 - AUDIT-logged as `AUDIT RELAY-DEVICE-TOKEN deviceTokenId=<id> from <ip>`;
   the token itself is never logged.
 
+### POST /view-link  (LAN only)
+The key for the browser page below. Body: `{}` for the current key (made on the
+first call), `{"renew": true}` for a new one, which ends every link made before.
+→ 200 `{"key": "<22 URL-safe characters>"}`. The link is
+  `http://<host-lan-ip>:<port>/#k=<key>`.
+→ 401 bad/missing token (the view key itself is refused here); 403 the request
+  came through the relay tunnel; 409 `webViewer` is off; 503 the key could not
+  be saved. Older agents answer 404.
+- AUDIT-logged as `AUDIT VIEW-LINK shown|renewed from <ip>`; the key is never logged.
+
+## Browser page (`GET /`)
+Optional (`webViewer`, default on). A page the agent serves by itself, so a
+device without the app can watch this PC on the same network: readings, 1 h /
+6 h / 24 h of history and the program list. It is view-only.
+
+- `GET /` needs no auth, because the page holds no readings. It comes with a
+  `Content-Security-Policy` that allows only its own script and style (by hash)
+  and requests to this agent, and it loads nothing from anywhere else.
+- The page reads its key from the part of the link after `#`, which browsers
+  never send to a server, and sends it as `X-CoreGauge-View-Key`.
+- That key opens `GET /snapshot` and `GET /history`. Every other route answers it
+  401, so it can't end a program, restart, shut down or make another link.
+- It is not among the headers the relay tunnel passes on, so it works on the
+  local network only.
+- The key lives in `view_key.json` next to `agent.py` (per machine, never commit
+  it). There is none until someone asks for a link.
+- With `webViewer` off, `GET /` answers 401 like any unknown path, and a key made
+  before opens nothing.
+- Names of programs and devices are shown as text, never as HTML.
+
+Pinned by `test_view_page.py`.
+
 ## LAN discovery (mDNS)
 Optional (`discoveryEnabled`, default on). The agent answers DNS-SD queries for
 `_coregauge._tcp.local` on UDP 5353 of every LAN interface: PTR to
@@ -488,7 +522,7 @@ display "n/a". Wire protocol is unchanged; this is purely a data-source note.
 ## Security notes
 - Binds `0.0.0.0` (LAN). Home-network assumption — do NOT port-forward.
 - Token auth on all state-changing + data endpoints; kill/power additionally gated
-  by config flags and denylists. Token comparison is constant-time
+  by config flags and denylists. The browser page's key reads and does nothing else. Token comparison is constant-time
   (`hmac.compare_digest`); a non-ASCII token header is rejected, never crashes.
 - Error routing in `agent.log`: connection-level hiccups (client disconnect,
   idle-socket timeout) get one line; genuine handler bugs get the full

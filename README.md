@@ -25,6 +25,7 @@ cd coregauge-linux
 ## What you can do with it
 
 - **Watch a headless Linux server or homelab box.** The agent runs as a systemd user service and starts at boot. Connect from a Linux or Windows desktop.
+- **Open it in a browser.** Any device on your network can show this machine's readings from a link, with no app. The page is view-only.
 - **Keep an eye on a local AI machine.** GPU load, temperature and VRAM for every NVIDIA, AMD and Intel card, plus which programs are using the GPU. The agent keeps 48 hours of readings.
 - **End a stuck process from another computer.** System processes are protected. The agent runs as your user, so it can end your processes and not those of other users.
 - **Restart or shut down remotely,** with a short countdown to cancel.
@@ -122,6 +123,24 @@ becomes a first-class monitored host:
 
 The agent also prints the phone steps + firewall hint on every startup
 (service logs: `journalctl --user -u pulse-agent.service`).
+
+## View this PC in a browser
+
+For a device without the app, such as an old tablet or a work laptop:
+
+1. In the desktop app, open Setup and press **Show link** under *View in a
+   browser*. On a server without a desktop, run
+   `python3 ~/.local/share/pulse-agent/agent.py --view-link`.
+2. Scan the QR code or open the link on the other device. Bookmark it to keep it.
+
+The page shows CPU, GPU, memory, disk, network, up to 24 hours of history and the
+program list. It is view-only: ending programs, restart and shut down stay in the
+apps. It works on your own network, not over the internet.
+
+Whoever has the link can see the readings. **Make a new link** (or
+`--new-view-link`) ends the old one, and `"webViewer": false` in `config.json`
+turns the page off. The connection is plain HTTP, like the apps on your network,
+so a browser may call it "not secure".
 
 ## Theming (cross-platform)
 
@@ -255,6 +274,7 @@ RULE
 | `autoUpdate` | true | install them automatically; `PULSE_NO_AUTO_UPDATE=1` also turns it off |
 | `relayEnabled` | true | outbound WSS to the CoreGauge relay (remote access); on by default |
 | `discoveryEnabled` | true | announce this PC on the local network (mDNS) so the phone app lists it by itself |
+| `webViewer` | true | the view-only [browser page](#view-this-pc-in-a-browser) |
 | `relayUrl` | `"https://relay.coregauge.app"` | relay base URL (plain `http://` only for loopback testing) |
 
 `PULSE_GPU_PROC=0` in the environment disables the per-process GPU
@@ -274,7 +294,8 @@ token): the agent falls back to in-memory defaults and logs it.
 
 ## Security model
 
-- Token auth on every route except `/health` (constant-time compare).
+- Token auth on every route except `/health` and the browser page (constant-time compare).
+- The browser page's link has its own key, which reads and does nothing else.
 - Full auth story (LAN token, relay registration, device tokens,
   server-side entitlement): [AUTHENTICATION.md](AUTHENTICATION.md).
 - Kill guards: never pid ≤ 4, never the agent itself, never its
@@ -305,6 +326,7 @@ python3 test_kill_race.py          # concurrent-kill races, isolated
 python3 test_audit_log.py          # audit trail, isolated instance
 python3 test_verb_framing.py       # HTTP verb/keep-alive abuse
 python3 test_adversarial*.py       # hostile framing batteries
+python3 test_view_page.py          # browser page + view-only key, isolated instance
 python3 test_supervisor.py         # supervisor stop-path (+ --restart)
 # live-agent batteries (start `python3 agent.py` on :8770 first):
 python3 test_smoke.py

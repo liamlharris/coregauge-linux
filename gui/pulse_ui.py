@@ -72,7 +72,7 @@ def build_css(theme, scheme):
     pa = comp.get("powerButtonA", ["#FA8C29", "#F5660F"])
     pb = comp.get("powerButtonB", ["#F05252", "#D92626"])
     return f"""
-    window {{ background-color: {p['background']}; }}
+    window, dialog.app-root {{ background-color: {p['background']}; }}
     * {{ font-family: {fam}; }}
     .app-root button {{
         background-image: none; background-color: transparent;
@@ -1325,6 +1325,7 @@ class CoreGaugeUI:
     def _open_settings(self):
         dlg = Gtk.Dialog(title="Setup", transient_for=self.win, modal=True)
         self._dlg = dlg
+        dlg.get_style_context().add_class("app-root")  # themed buttons, as in the window
         dlg.set_default_size(460, 780)
         content = dlg.get_content_area()
         scroll = Gtk.ScrolledWindow()
@@ -1344,6 +1345,9 @@ class CoreGaugeUI:
         # --- This PC (agent) ---
         box.pack_start(self._settings_section(
             "This PC — agent", self._build_agent_section), False, False, 0)
+        # --- Browser page ---
+        box.pack_start(self._settings_section(
+            "View in a browser", self._build_view_section), False, False, 0)
         # --- Polling + appearance + system ---
         box.pack_start(self._settings_section(
             "Polling & appearance", self._build_prefs_section), False, False, 0)
@@ -1354,7 +1358,8 @@ class CoreGaugeUI:
         about.set_halign(Gtk.Align.CENTER)
         box.pack_start(about, False, False, 0)
 
-        dlg.add_button("Done", Gtk.ResponseType.OK)
+        done = dlg.add_button("Done", Gtk.ResponseType.OK)
+        done.get_style_context().add_class("btn")
         dlg.set_default_response(Gtk.ResponseType.OK)
         dlg.connect("delete-event", lambda w, e: (dlg.response(Gtk.ResponseType.OK), True)[1])
         dlg.show_all()
@@ -1664,6 +1669,87 @@ class CoreGaugeUI:
                 f"Agent {state} on port {ag.get('port')}", dot_col)
         else:
             self._agent_status_lbl.set_text("Agent not installed on this PC.")
+
+    def _build_view_section(self, card):
+        """Link and QR code of this PC's view-only page. The agent makes the
+        key on the first click, so nobody has a link nobody asked for."""
+        ag = core.local_agent_status()
+        lan = core.lan_ip()
+        about = self._label(
+            "Opens this PC's readings and programs on any device on your network, without an "
+            "app. It can't end programs, restart or shut down. Whoever has the link can see "
+            "them, and a new link ends the old one.", "caption")
+        about.set_line_wrap(True)
+        card.pack_start(about, False, False, 0)
+        slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.pack_start(slot, False, False, 0)
+        if not ag.get("running") or not ag.get("token") or not lan:
+            why = ("Start this PC's agent to get a link." if lan or not ag.get("running")
+                   else "Connect this PC to a network to get a link.")
+            slot.pack_start(self._label(why, "caption"), False, False, 0)
+            return
+        client = core.AgentClient(lan, ag.get("port"), ag.get("token"))
+        show = Gtk.Button(label="Show link")
+        show.get_style_context().add_class("btn")
+        show.set_halign(Gtk.Align.START)
+        show.connect("clicked", lambda b: self._view_link(slot, client, b))
+        slot.pack_start(show, False, False, 0)
+        self._view_status_lbl = self._label("", "caption")
+        self._view_status_lbl.set_line_wrap(True)
+        card.pack_start(self._view_status_lbl, False, False, 0)
+
+    def _view_link(self, slot, client, button, renew=False):
+        button.set_sensitive(False)
+        threading.Thread(target=self._view_link_worker, args=(slot, client, button, renew),
+                         daemon=True).start()
+
+    def _view_link_worker(self, slot, client, button, renew):
+        try:
+            url = core.view_url(client.host, client.port, client.view_key(renew))
+        except core.AgentError as exc:
+            GLib.idle_add(self._view_link_failed, button, exc.friendly)
+        else:
+            GLib.idle_add(self._fill_view_link, slot, client, url, self._qr_png(url), renew)
+
+    def _view_link_failed(self, button, message):
+        if button.get_parent() is None:  # settings closed before the agent answered
+            return False
+        button.set_sensitive(True)
+        _set_colored_text(self._view_status_lbl, f"No link: {message}",
+                          self.theme.color(self.scheme, "danger"))
+        return False
+
+    def _fill_view_link(self, slot, client, url, png_bytes, renewed):
+        if slot.get_parent() is None:  # settings closed before the agent answered
+            return False
+        for child in slot.get_children():
+            slot.remove(child)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        qr_slot = Gtk.Box()
+        qr_slot.set_size_request(128, 128)
+        row.pack_start(qr_slot, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        col.set_valign(Gtk.Align.CENTER)
+        link = self._label(url, "detail")
+        link.set_selectable(True)
+        link.set_ellipsize(Pango.EllipsizeMode.END)
+        col.pack_start(link, False, False, 0)
+        for text, action in (
+                ("Copy link", lambda b: self._copy(url, "Browser link")),
+                ("Open here", lambda b: webbrowser.open(url)),
+                ("Make a new link", lambda b: self._view_link(slot, client, b, renew=True))):
+            btn = Gtk.Button(label=text)
+            btn.get_style_context().add_class("btn")
+            btn.connect("clicked", action)
+            col.pack_start(btn, False, False, 0)
+        row.pack_start(col, True, True, 0)
+        slot.pack_start(row, False, False, 0)
+        slot.show_all()
+        self._fill_qr(qr_slot, png_bytes)
+        _set_colored_text(self._view_status_lbl,
+                          "New link made. The old one no longer works." if renewed else "",
+                          self.theme.color(self.scheme, "success"))
+        return False
 
     def _build_prefs_section(self, card):
         grid = Gtk.Grid()
