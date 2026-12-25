@@ -6,7 +6,7 @@
 
 CoreGauge is a free, open source system monitor for Linux desktops and headless servers. It shows CPU and GPU temperature and load, VRAM, memory, disk, network and what is using them. From another computer on your network you can watch the same readings, end a process, or restart and shut down the machine. An iPhone app is in beta.
 
-It needs Python 3.9 or newer and nothing else: no pip packages, no Docker, no database.
+The agent needs Python 3.9 or newer and nothing else: no pip packages, no Docker, no database. The desktop app is optional and uses GTK3.
 
 ```bash
 git clone https://github.com/liamlharris/coregauge-linux.git
