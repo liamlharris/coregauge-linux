@@ -30,7 +30,7 @@ cd coregauge-linux
 - **Restart or shut down remotely,** with a short countdown to cancel.
 - **Build on it.** Readings and controls are a small [HTTP/JSON API](PROTOCOL.md) with token authentication.
 
-Everything on your own network is free, with no account and no ads. Checking a machine from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
+Monitoring and control on your own network are free, with no account and no ads. Checking a machine from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
 
 ## Good to know before you install
 
