@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 APP_NAME = "CoreGauge"
 APP_ID = "coregauge"
 LEGACY_APP_ID = "pulse-gui"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 PROTOCOL_VERSION = 1
 UPDATE_CHECK_INTERVAL = 24 * 3600
 
