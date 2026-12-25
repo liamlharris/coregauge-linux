@@ -1,18 +1,55 @@
 <p align="center">
-  <img src="Assets/Logo/coregauge-logo-transparent-256.png" alt="CoreGauge" width="128" height="128" />
+  <img src="Assets/Logo/coregauge-logo-transparent-256.png" alt="CoreGauge logo" width="128" height="128" />
 </p>
 
-# CoreGauge agent — Linux
+# CoreGauge for Linux: monitor a PC or server and control it from another screen
 
-LAN-reachable PC stats + process/power control agent for [CoreGauge](https://coregauge.app). Wire-compatible
-(port-for-port) with the Windows CoreGauge agent: same endpoints, same JSON
-shapes, same auth, same audit trail — per `PROTOCOL.md` (v1). Point any
-CoreGauge client (Windows app, Mac app, phone) at a Linux box and
-it just works.
+CoreGauge is a free, open source system monitor for Linux desktops and headless servers. It shows CPU and GPU temperature and load, VRAM, memory, disk, network and what is using them. From another computer on your network you can watch the same readings, end a process, or restart and shut down the machine. An iPhone app is in beta.
+
+It needs Python 3.9 or newer and nothing else: no pip packages, no Docker, no database.
+
+```bash
+git clone https://github.com/liamlharris/coregauge-linux.git
+cd coregauge-linux
+./install.sh
+```
+
+[Website](https://coregauge.app) · [Linux setup guide](https://coregauge.app/linux.html) · [Try the live demo](https://coregauge.app/demo.html) · [API docs](https://coregauge.app/docs.html) · [iPhone beta](https://coregauge.app/beta) · [CoreGauge for Windows](https://github.com/liamlharris/coregauge-win)
+
+<p align="center">
+  <img src="Assets/Screenshots/dashboard.png" alt="CoreGauge desktop app on Linux with CPU and GPU temperature, load, VRAM, memory, disk and network" width="400" />
+  <img src="Assets/Screenshots/processes.png" alt="CoreGauge process list on Linux sorted by CPU, with search and a button to end each process" width="400" />
+</p>
+<p align="center"><sub>The real desktop app, showing sample data.</sub></p>
+
+## What you can do with it
+
+- **Watch a headless Linux server or homelab box.** The agent runs as a systemd user service and starts at boot. Connect from a Linux or Windows desktop.
+- **Keep an eye on a local AI machine.** GPU load, temperature and VRAM for every NVIDIA, AMD and Intel card, plus which process is using them. The agent keeps 48 hours of readings.
+- **End a stuck process from another computer.** System processes are protected. The agent runs as your user, so it can end your processes and not those of other users.
+- **Restart or shut down remotely,** with a short countdown to cancel.
+- **Build on it.** Readings and controls are a small [HTTP/JSON API](PROTOCOL.md) with token authentication.
+
+Everything on your own network is free, with no account and no ads. Checking a machine from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
+
+## Good to know before you install
+
+- **AMD and Intel GPUs:** support is new and was tested with simulated cards only. If yours reads wrong, please [open an issue](https://github.com/liamlharris/coregauge-linux/issues).
+- **Restart and shutdown follow your system's own rules.** On a server where nobody is signed in, most distributions refuse them to a normal user unless you allow it, for example with a polkit rule.
+- **Relay:** the agent keeps an encrypted connection to our relay so access from a phone away from home can work. Set `relayEnabled` to `false` in `config.json` to turn it off. The [privacy policy](https://coregauge.app/privacy.html) says what the relay stores.
+
+Questions? See [support](https://coregauge.app/support.html). The rest of this page is the full reference.
+
+## How it is built
+
+This repository holds the agent (`agent.py`) and an optional GTK3 desktop app (`gui/`). The agent is
+wire-compatible with the Windows CoreGauge agent: same endpoints, same JSON
+shapes, same auth, same audit trail, per [`PROTOCOL.md`](PROTOCOL.md) (v1). Any
+CoreGauge app can connect to it.
 
 **Zero dependencies.** Pure Python 3.9+ stdlib. No psutil, no pip, no
-third-party anything — it reads `/proc`, `/sys`, and (when present)
-`nvidia-smi` directly. NVIDIA, AMD and Intel GPUs all work, several at once.
+third-party anything. It reads `/proc`, `/sys`, and (when present)
+`nvidia-smi` directly.
 
 ## GUI client (Linux desktop)
 
