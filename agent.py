@@ -1190,8 +1190,8 @@ class DrmGpus:
         self._failed = False
 
     def read(self):
-        """(gpus, {pid: MiB}, {pid: usage %}); gpus in the /snapshot shape,
-        cards before integrated GPUs, in a fixed order."""
+        """(gpus, {pid: MiB}, {pid: usage %}, {pid: MiB on a card}); gpus in the
+        /snapshot shape, cards before integrated GPUs, in a fixed order."""
         with self._lock:
             now = self._clock()
             if self._result is not None and now - self._read_at < self._CACHE:
@@ -1202,7 +1202,7 @@ class DrmGpus:
                 if not self._failed:
                     self._failed = True
                     log(f"AMD/Intel GPU read failed ({e!r}); those GPUs are left out")
-                self._result = ([], {}, {})
+                self._result = ([], {}, {}, {})
             self._read_at = now
             return self._result
 
@@ -1326,12 +1326,12 @@ class DrmGpus:
         if self._cards_at is None or now - self._cards_at >= self._RESCAN:
             self._cards, self._cards_at = self._find_cards(), now
         if not self._cards:
-            return [], {}, {}
+            return [], {}, {}, {}
 
         clients = self._scan_clients()
         engines = {}   # pdev -> {engine: usage %}
         by_pid = {}    # (pid, pdev, engine) -> usage %
-        on_card = {}   # pdev -> bytes of card memory in use
+        on_card = {}   # pdev -> {pid: bytes of card memory in use}
         proc_mem, proc_util = {}, {}
         for key, (pid, eng, memory) in clients.items():
             before = self._clients.get(key, {})
@@ -1349,20 +1349,26 @@ class DrmGpus:
                 by_pid[slot] = by_pid.get(slot, 0.0) + pct
             for region, size in memory.items():
                 if region.startswith(("vram", "local")):
-                    on_card[key[0]] = on_card.get(key[0], 0) + size
+                    pids = on_card.setdefault(key[0], {})
+                    pids[pid] = pids.get(pid, 0) + size
                 if region != "cpu" and not region.startswith("stolen"):
                     proc_mem[pid] = proc_mem.get(pid, 0.0) + size / 1048576.0
         self._clients = {k: v[1] for k, v in clients.items()}
         for (pid, _pdev, _name), pct in by_pid.items():
             proc_util[pid] = max(proc_util.get(pid, 0.0), pct)
 
-        gpus = []
+        gpus, proc_vram = [], {}
         for card in self._cards:
+            used = on_card.get(card["pdev"], {})
             gpu = self._read_card(card, elapsed, engines.get(card["pdev"]),
-                                  on_card.get(card["pdev"], 0))
+                                  sum(used.values()))
             if gpu is not None:
                 gpus.append(gpu)
-        return gpus, proc_mem, proc_util
+            if 0 < (card["vram"] or 0) < _GIB:
+                continue  # RAM set aside for built-in graphics, see _read_card
+            for pid, size in used.items():
+                proc_vram[pid] = proc_vram.get(pid, 0.0) + size / 1048576.0
+        return gpus, proc_mem, proc_util, proc_vram
 
     def _read_card(self, card, elapsed, engines, client_vram):
         asleep = (_read_file(os.path.join(card["dev"], "power", "runtime_status"))
@@ -1729,24 +1735,28 @@ class Sampler(threading.Thread):
     # ---- Per-process GPU stats (Linux analogue of the Windows PDH
     # "GPU Process Memory" / "GPU Engine" counters) ----
     # Memory: nvidia-smi --query-compute-apps=pid,used_memory (CUDA
-    # contexts; nvidia-smi cannot see pure graphics contexts — a platform
-    # limitation documented in PROTOCOL.md). Utilization: nvidia-smi pmon
-    # -c 1 -s um (per-process SM%, all GPU contexts). Both are polled on
-    # the same 2 s cycle as the GPU object and cached; either source can
-    # degrade to null independently. PULSE_GPU_PROC=0 disables the extra
-    # subprocesses entirely (lean mode) — the fields then stay null, which
-    # the protocol explicitly allows.
+    # contexts only) and the "fb" column of nvidia-smi pmon -c 1 -s um
+    # (every process on the card, games too). Utilization: the same pmon's
+    # SM%. Both are polled on the same 2 s cycle as the GPU object and
+    # cached; either source can degrade to null independently.
+    # PULSE_GPU_PROC=0 disables the extra subprocesses entirely (lean
+    # mode) — the fields then stay null, which the protocol explicitly
+    # allows.
     # AMD and Intel processes come from DrmGpus' fdinfo scan instead.
     def _gpu_process_stats(self):
-        """({pid: GPU MiB}, {pid: utilization %}) across every GPU: memory
-        adds up, utilization is the busiest GPU's. Never raises."""
+        """({pid: GPU MiB}, {pid: utilization %}, {pid: MiB on a card}) across
+        every GPU: memory adds up, utilization is the busiest GPU's. NVIDIA
+        only reports memory on the card. Never raises."""
         mem, util = (dict(d) for d in self._nvidia_process_stats())
-        _gpus, drm_mem, drm_util = self._drm.read()
+        vram = dict(mem)
+        _gpus, drm_mem, drm_util, drm_vram = self._drm.read()
         for pid, val in drm_mem.items():
             mem[pid] = mem.get(pid, 0.0) + val
         for pid, val in drm_util.items():
             util[pid] = max(util.get(pid, 0.0), val)
-        return mem, util
+        for pid, val in drm_vram.items():
+            vram[pid] = vram.get(pid, 0.0) + val
+        return mem, util, vram
 
     def _nvidia_process_stats(self):
         """The NVIDIA part of _gpu_process_stats."""
@@ -1786,7 +1796,9 @@ class Sampler(threading.Thread):
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 2 and parts[0].isdigit():
                     try:
-                        mem_out[int(parts[0])] = float(parts[1])
+                        # One row per card the process uses.
+                        pid = int(parts[0])
+                        mem_out[pid] = mem_out.get(pid, 0.0) + float(parts[1])
                     except ValueError:
                         continue
         status, out, _err = _gpu_spawn_argv(
@@ -1798,8 +1810,9 @@ class Sampler(threading.Thread):
                     "(driver timed out); gpuUtilPercent stays null")
         elif status == "ok":
             lines = (out or "").strip().splitlines()
-            pid_i = sm_i = None
+            pid_i = sm_i = fb_i = None
             body_start = 0
+            fb_mem = {}
             for i, line in enumerate(lines):
                 if line.startswith("#"):
                     cols = [c.strip() for c in line.lstrip("#").split()]
@@ -1807,15 +1820,23 @@ class Sampler(threading.Thread):
                         pid_i = cols.index("pid")
                     if "sm" in cols:
                         sm_i = cols.index("sm")
+                    if "fb" in cols:
+                        fb_i = cols.index("fb")
                     body_start = i + 1
                     continue
             if pid_i is not None and sm_i is not None:
                 for line in lines[body_start:]:
                     f = line.split()
-                    if len(f) <= max(pid_i, sm_i):
+                    if len(f) <= max(pid_i, sm_i, fb_i or 0):
                         continue
                     try:
                         pid = int(f[pid_i])
+                        if fb_i is not None and f[fb_i] not in ("-", "N/A"):
+                            # Compute and graphics rows of one process on one
+                            # card (first column) report the same memory.
+                            on_card = fb_mem.setdefault(pid, {})
+                            on_card[f[0]] = max(on_card.get(f[0], 0.0),
+                                                float(f[fb_i]))
                         sm = f[sm_i]
                         if sm in ("-", "N/A"):
                             continue
@@ -1827,6 +1848,8 @@ class Sampler(threading.Thread):
                     # Windows GPU Engine counter).
                     if val > util_out.get(pid, 0.0):
                         util_out[pid] = val
+            for pid, on_card in fb_mem.items():
+                mem_out[pid] = max(mem_out.get(pid, 0.0), sum(on_card.values()))
         self._gpu_proc_mem = mem_out
         self._gpu_proc_util = util_out
         return mem_out, util_out
@@ -1834,7 +1857,7 @@ class Sampler(threading.Thread):
     def _collect_processes(self):
         now_mono = time.monotonic()
         cores = max(1, os.cpu_count() or 1)
-        gpu_mem, gpu_util = self._gpu_process_stats()  # ({}, {}) if absent
+        gpu_mem, gpu_util, vram = self._gpu_process_stats()  # all {} if absent
         entries = []
         seen = set()
         try:
@@ -1877,6 +1900,7 @@ class Sampler(threading.Thread):
                 "cpuUsage": round(cpu, 1),
                 "memoryMB": round(mem_mb, 1),
                 "gpuMemoryMB": _round_gpu_mb(gpu_mem.get(pid)),
+                "vramMB": _round_gpu_mb(vram.get(pid, 0.0 if pid in gpu_mem else None)),
                 "gpuUtilPercent": _round_gpu_util(gpu_util.get(pid)),
                 "isSystem": pid <= 4 or ppid == 2 or _is_system_proc(name, ppid),
             })

@@ -240,10 +240,11 @@ def main():
                 # Swift Codable ignores unknown keys, so the phone app keeps
                 # decoding unchanged; the app draft may add the fields later.
                 bad = [p for p in ps
-                       if not (isinstance(p, dict) and set(p.keys()) == {"pid", "name", "cpuUsage", "memoryMB", "gpuMemoryMB", "gpuUtilPercent", "isSystem"}
+                       if not (isinstance(p, dict) and set(p.keys()) == {"pid", "name", "cpuUsage", "memoryMB", "gpuMemoryMB", "vramMB", "gpuUtilPercent", "isSystem"}
                                and is_int(p.get("pid")) and isinstance(p.get("name"), str)
                                and is_num(p.get("cpuUsage")) and is_num(p.get("memoryMB"))
                                and (p.get("gpuMemoryMB") is None or is_num(p.get("gpuMemoryMB")))
+                               and (p.get("vramMB") is None or is_num(p.get("vramMB")))
                                and (p.get("gpuUtilPercent") is None or is_num(p.get("gpuUtilPercent")))
                                and isinstance(p.get("isSystem"), bool))]
                 check("every process item matches ProcessDTO exactly", not bad,

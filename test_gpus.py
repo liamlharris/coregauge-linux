@@ -76,7 +76,7 @@ class Tree:
         return self.gpus.read()
 
 
-def sampler(rows, extras, drm=([], {}, {})):
+def sampler(rows, extras, drm=([], {}, {}, {})):
     """A Sampler whose nvidia-smi prints `rows`, polled once."""
     s = agent.Sampler({}, clock=lambda: 5000.0)
     s._drm = type("Drm", (), {"read": lambda self: drm})()
@@ -87,7 +87,7 @@ def sampler(rows, extras, drm=([], {}, {})):
     return s
 
 
-real_spawn = agent._gpu_spawn
+real_spawn, real_spawn_argv = agent._gpu_spawn, agent._gpu_spawn_argv
 real_ids, real_pci = agent._AMDGPU_IDS, agent._PCI_IDS
 real_vram = agent._intel_vram_total
 real_ioctl = agent.fcntl.ioctl
@@ -109,6 +109,36 @@ try:
     s = sampler("Broken, [N/A], 97, 1, 2\n" + two, "1.0, 0x0\n2.0, 0x0\n3.0, 0x0\n")
     check("nvidia: an unreadable card is left out, the others keep their extras",
           [g["powerW"] for g in s._gpus] == [2.0, 3.0], s._gpus)
+
+    # Per process: compute-apps lists CUDA programs only, pmon games too.
+    apps = "4210, 11200\n4210, 9000\n77, 300\n"
+    pmon = (
+        "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command \n"
+        "# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name \n"
+        "    0       1507      G      -      -      -      -      -      -    210      0    Xorg\n"
+        "    0       4210      C     91     40      -      -      -      -  11200      0    ollama\n"
+        "    1       4210      C     12      5      -      -      -      -   9000      0    ollama\n"
+        "    0       5120    C+G     60     20      -      -      -      -   6100      0    game\n"
+        "    1          -      -      -      -      -      -      -      -      -      -    -\n")
+
+    def nvidia_processes(pmon_answer):
+        s = sampler(two, "1.0, 0x0\n2.0, 0x0\n")
+        agent._gpu_spawn_argv = lambda argv, timeout, clock=None: (
+            pmon_answer if "pmon" in argv else ("ok", apps, None))
+        return s._nvidia_process_stats()
+    mem, util = nvidia_processes(("ok", pmon, None))
+    check("nvidia: a game's memory is read, not only CUDA programs'",
+          (mem.get(5120), mem.get(1507)) == (6100.0, 210.0), mem)
+    check("nvidia: a program on two cards adds up", mem.get(4210) == 20200.0, mem)
+    check("nvidia: a program only compute-apps knows is kept", mem.get(77) == 300.0, mem)
+    check("nvidia: process usage is its busiest card's",
+          util == {4210: 91.0, 5120: 60.0}, util)
+    check("nvidia: without pmon the CUDA programs remain",
+          nvidia_processes(("timeout", None, None)) == ({4210: 20200.0, 77: 300.0}, {}))
+    old = "# gpu pid type sm mem enc dec command\n# Idx # C/G % % % % name\n0 5120 G 60 20 0 0 game\n"
+    check("nvidia: a driver whose pmon has no memory column",
+          nvidia_processes(("ok", old, None)) == ({4210: 20200.0, 77: 300.0}, {5120: 60.0}))
+    agent._gpu_spawn_argv = real_spawn_argv
 
     # ---- 2. AMD: a card next to a Ryzen's integrated GPU ----
     ids = os.path.join(ROOT, "amdgpu.ids")
@@ -143,7 +173,7 @@ try:
         "hwmon/hwmon3/temp3_input": 80000, "hwmon/hwmon3/temp3_label": "mem",
         "hwmon/hwmon3/power1_average": 301500000})
     amd.card(2, "0000:04:00.0", "0x10de", "0x2204", "nvidia", {})
-    gpus, _, _ = amd.read()
+    gpus = amd.read()[0]
     check("amd: the RAM set aside for the integrated GPU is not shown as VRAM",
           (gpus[1]["memoryUsedGB"], gpus[1]["memoryTotalGB"]) == (0.0, 0.0), gpus)
     check("amd: the card comes before the integrated GPU, NVIDIA is left to nvidia-smi",
@@ -166,13 +196,18 @@ try:
     amd.fd(4242, 9, amd_info(0, 0))
     amd.fd(4242, 10, amd_info(0, 0))           # the same client, a second fd
     amd.fd(4242, 3, "pos: 0", target="/home/me/file")
+    # The same program's windows on the integrated GPU, in RAM set aside for it.
+    amd.fd(4242, 11, amd_info(0, 0).replace("0000:03:00.0", "0000:01:00.0"))
     amd.read()
     amd.fd(4242, 9, amd_info(500_000_000, 1_500_000_000))
     amd.fd(4242, 10, amd_info(500_000_000, 1_500_000_000))
-    gpus, mem, util = amd.read(after=2.0)
+    gpus, mem, util, vram = amd.read(after=2.0)
     check("amd: process usage is its busiest engine, a client counts once",
           abs(util.get(4242, 0) - 75.0) < 0.01, util)
-    check("amd: process memory is VRAM + GTT", mem == {4242: 2049.0}, mem)
+    check("amd: process memory is VRAM + GTT, on every GPU",
+          mem == {4242: 2 * 2049.0}, mem)
+    check("amd: process VRAM is only what sits on the card",
+          vram == {4242: 2048.0}, vram)
     check("amd: card usage still comes from gpu_busy_percent", gpus[0]["usage"] == 88.0)
 
     # ---- 3. a powered-down laptop card is idle and is not woken up ----
@@ -180,7 +215,7 @@ try:
     touched, real_read = [], agent._read_file
     agent._read_file = lambda path: touched.append(path) or real_read(path)
     try:
-        gpus, _, _ = amd.read()
+        gpus = amd.read()[0]
     finally:
         agent._read_file = real_read
     check("asleep: reported idle, size still known", (
@@ -209,7 +244,7 @@ try:
     intel.write("drm/card0/gt/gt0/rc6_residency_ms", 1000)
     intel.fd(100, 5, i915_info(1, 400_000_000, 1_600_000_000))
     intel.fd(200, 5, i915_info(2, 300_000_000, 1_600_000_000))
-    gpus, mem, util = intel.read(after=2.0)
+    gpus, mem, util, vram = intel.read(after=2.0)
     check("intel: usage is the busiest engine over all processes, per engine count",
           len(gpus) == 1 and gpus[0]["usage"] == 80.0, gpus)
     check("intel: name, no memory of its own, no sensor", (
@@ -217,6 +252,7 @@ try:
         == ("Intel UHD Graphics 770", 0.0, None), gpus)
     check("intel: per process", util == {100: 40.0, 200: 40.0}
           and mem == {100: 2.0, 200: 2.0}, (util, mem))
+    check("intel: no VRAM per process without a card", vram == {}, vram)
     # A version 1.0 phone decodes these four as plain numbers and a string.
     check("intel: fields older apps require are never null", all(
         isinstance(gpus[0][k], float) for k in ("usage", "memoryUsedGB",
@@ -227,7 +263,7 @@ try:
     os.makedirs(intel.proc)
     intel.read()
     intel.write("drm/card0/gt/gt0/rc6_residency_ms", 1500)
-    gpus, _, _ = intel.read(after=2.0)
+    gpus = intel.read(after=2.0)[0]
     check("intel: awake 1.5 of 2 s reads 75 %", gpus and gpus[0]["usage"] == 75.0, gpus)
 
     # ---- 6. Intel Arc on the xe driver: cycles, energy, a driver query ----
@@ -252,12 +288,13 @@ try:
     arc.read()
     arc.fd(300, 4, xe_info(9000, 110000))
     arc.write("pci/0000:03:00.0/hwmon/hwmon4/energy1_input", 301_000_000)
-    gpus, _, util = arc.read(after=2.0)
+    gpus, _, util, vram = arc.read(after=2.0)
     check("arc: readings", gpus and gpus[0] == {
         "usage": 80.0, "temperature": 52.0, "memoryUsedGB": 3.0,
         "memoryTotalGB": 12.0, "name": "Intel Arc B580", "powerW": 150.0,
         "throttleReasons": None}, gpus)
-    check("arc: per process", util == {300: 80.0}, util)
+    check("arc: per process", util == {300: 80.0} and vram == {300: 3072.0},
+          (util, vram))
     arc.read(after=61.0)
     check("arc: memory size asked once, on the card's own node",
           asked == [("/dev/dri/renderD129", "xe")], asked)
@@ -311,14 +348,25 @@ try:
 
     # ---- 9. mixed vendors, and what reaches the wire ----
     arc_gpu = dict(gpus[0])
-    s = sampler(two, "1.0, 0x0\n2.0, 0x0\n", ([arc_gpu], {9: 10.0}, {9: 50.0}))
+    s = sampler(two, "1.0, 0x0\n2.0, 0x0\n", ([arc_gpu], {9: 10.0}, {9: 50.0}, {9: 8.0}))
     check("mixed: NVIDIA first, so a PC that already worked keeps its main GPU",
           [g["name"] for g in s._gpus][-1] == "Intel Arc B580" and len(s._gpus) == 3)
     s._nvidia_process_stats = lambda: ({9: 5.0, 8: 1.0}, {9: 20.0, 8: 60.0})
     check("mixed: process memory adds up, usage is the busiest GPU's",
-          s._gpu_process_stats() == ({9: 15.0, 8: 1.0}, {9: 50.0, 8: 60.0}))
-    s = sampler("", "", ([arc_gpu], {}, {}))
+          s._gpu_process_stats() == ({9: 15.0, 8: 1.0}, {9: 50.0, 8: 60.0},
+                                     {9: 13.0, 8: 1.0}))
+    s = sampler("", "", ([arc_gpu], {}, {}, {}))
+    s._gpu_process_stats = lambda: ({os.getpid(): 900.0, 1: 40.0}, {},
+                                    {os.getpid(): 700.04})
     snap = s._collect()
+    rows = {p["pid"]: (p["gpuMemoryMB"], p.get("vramMB", "missing"))
+            for p in snap["processes"]}
+    check("snapshot: a program's VRAM next to all of its GPU memory",
+          rows.pop(os.getpid()) == (900.0, 700.0), snap["processes"])
+    check("snapshot: GPU memory but none of it on a card is 0, not null",
+          rows.pop(1) == (40.0, 0.0), snap["processes"])
+    check("snapshot: a program that doesn't use the GPU says null",
+          set(rows.values()) <= {(None, None)}, rows)
     check("snapshot: gpu is the first of gpus",
           snap["gpus"] == [arc_gpu] and snap["gpu"] == arc_gpu)
 
@@ -348,12 +396,12 @@ try:
     broken = Tree("broken")
     broken.gpus._find_cards = lambda: 1 / 0
     check("an unexpected error leaves those GPUs out",
-          broken.read() == ([], {}, {}) and broken.read() == ([], {}, {}))
+          broken.read() == ([], {}, {}, {}) and broken.read() == ([], {}, {}, {}))
     empty = Tree("empty")
     empty.fd(1, 1, "drm-pdev: x\ndrm-client-id: 1\ndrm-engine-gfx: 5 ns")
-    check("a PC without AMD or Intel GPUs", empty.read() == ([], {}, {}))
+    check("a PC without AMD or Intel GPUs", empty.read() == ([], {}, {}, {}))
 finally:
-    agent._gpu_spawn = real_spawn
+    agent._gpu_spawn, agent._gpu_spawn_argv = real_spawn, real_spawn_argv
     agent._intel_vram_total = real_vram
     agent.fcntl.ioctl = real_ioctl
     shutil.rmtree(ROOT, ignore_errors=True)
