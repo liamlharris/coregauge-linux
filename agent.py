@@ -83,6 +83,7 @@ DEFAULT_CONFIG = {
                                    # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
     "discoveryEnabled": True,      # announce on the LAN so the phone app finds this PC
+    "webViewer": True,             # GET / shows the readings in a browser, to who has the link
 }
 
 # Numeric config fields: (min, max, cast). Sanitized ONCE at load so no
@@ -100,7 +101,7 @@ NUMERIC_CONFIG = {
     "historyRetentionHours": (1, 168, int),
 }
 BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "checkUpdates",
-               "autoUpdate", "relayEnabled", "discoveryEnabled")
+               "autoUpdate", "relayEnabled", "discoveryEnabled", "webViewer")
 
 
 def _sanitize_config(file_cfg: dict) -> dict:
@@ -3162,6 +3163,30 @@ class Handler(BaseHTTPRequestHandler):
         expected = str(self.server.config["token"]).encode("utf-8")
         return hmac.compare_digest(sent, expected)
 
+    def _view_authorized(self) -> bool:
+        """True for the browser page's key. It only ever opens the two routes
+        that read: do_GET asks for it there, and do_POST never does."""
+        sent = (self.headers.get(_VIEW_KEY_HDR) or "").strip().encode("utf-8", "surrogateescape")
+        if not sent or not self.server.config.get("webViewer", True):
+            return False
+        key = _view_key()
+        return key is not None and hmac.compare_digest(sent, key.encode("utf-8"))
+
+    def _view_page(self) -> None:
+        body, csp = _VIEW_PAGE_BYTES, _VIEW_PAGE_CSP
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")  # an updated agent brings its own page
+            self.send_header("Content-Security-Policy", csp)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+
     def _reject_unauthorized(self):
         log(f"AUDIT 401 unauthorized {self.command} "
             f"{self.path.split('?', 1)[0]} from {self._client_ip()}")
@@ -3285,7 +3310,12 @@ class Handler(BaseHTTPRequestHandler):
                 if ent is not None:  # additive: absent until the relay says
                     payload["relay"]["premium"] = dict(ent)
             return self._send(200, payload)
-        if not self._authorized():
+        if self.server.config.get("webViewer", True):
+            if path == "/":
+                return self._view_page()  # holds no readings, so it needs no key
+            if path in _BROWSER_ICONS:  # browsers ask by themselves: not worth an audit line
+                return self._send(404, {"error": "not found"})
+        if not self._authorized() and not (path in _VIEW_ROUTES and self._view_authorized()):
             return self._reject_unauthorized()
         if path == "/snapshot":
             return self._snapshot(query)
@@ -3389,7 +3419,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._power(body)
         if path == "/relay/device-token":
             return self._relay_pair(body)
+        if path == "/view-link":
+            return self._view_link(body)
         return self._send(404, {"error": "not found"})
+
+    def _view_link(self, body: dict):
+        """POST /view-link — the key for the browser page's link (PROTOCOL.md
+        "Browser page"). {"renew": true} replaces it, which ends every link
+        handed out before. LAN only, like the page itself."""
+        if self.headers.get(_RELAY_VIA_HDR):
+            return self._send(403, {"error": "the browser page is LAN-only"})
+        if not self.server.config.get("webViewer", True):
+            return self._send(409, {"error": "the browser page is turned off on this PC"})
+        renew = body.get("renew") is True
+        try:
+            key = make_view_key(renew)
+        except OSError as e:
+            return self._send(503, {"error": f"could not save the view key ({e.strerror or e})"})
+        log(f"AUDIT VIEW-LINK {'renewed' if renew else 'shown'} from {self._client_ip()}")
+        return self._send(200, {"key": key})
 
     def _relay_pair(self, body: dict):
         """POST /relay/device-token — mint a relay deviceToken for an ALREADY-paired
@@ -4881,6 +4929,727 @@ def relay_pair(config):
     return 0
 
 
+# ---- Browser page (PROTOCOL.md "Browser page") ------------------------------
+# GET / shows this PC's readings in any browser on the LAN, for devices without
+# an app. The link's key can read and nothing else, so it is not the token: the
+# token also ends programs and shuts the PC down. The page is part of this file
+# because that is what installs and self-update replace. The Windows agent has
+# the same page: change both.
+VIEW_KEY_PATH = os.path.join(HERE, "view_key.json")  # 0600, git-ignored
+_VIEW_KEY_HDR = "X-CoreGauge-View-Key"  # not in _RELAY_HDRS: it never works through the relay
+_VIEW_ROUTES = ("/snapshot", "/history")
+_BROWSER_ICONS = ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png")
+_view_key_lock = threading.Lock()
+
+
+def _view_key():
+    """The current key, or None: until someone asks for a link there is none,
+    and nothing opens the page's readings. Read on every request, because
+    --view-link runs in another process."""
+    try:
+        with open(VIEW_KEY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    key = data.get("viewKey") if isinstance(data, dict) else None
+    return key if isinstance(key, str) and len(key) >= 16 else None
+
+
+def make_view_key(renew: bool = False) -> str:
+    """The key for a link, created when there is none or *renew*. Raises
+    OSError when it can't be saved."""
+    with _view_key_lock:
+        key = None if renew else _view_key()
+        if key is None:
+            key = secrets.token_urlsafe(16)
+            tmp = VIEW_KEY_PATH + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"viewKey": key}, f)
+            os.replace(tmp, VIEW_KEY_PATH)
+        return key
+
+
+def view_link(config, renew: bool = False) -> int:
+    """--view-link / --new-view-link: print the page's link and its QR code."""
+    if not config.get("webViewer", True):
+        print('The browser page is turned off: "webViewer" is false in config.json.')
+        return 1
+    try:
+        key = make_view_key(renew)
+    except OSError as e:
+        print(f"Could not save the view key: {e}")
+        return 1
+    url = f"http://{lan_ip()}:{config['port']}/#k={key}"
+    qr = shutil.which("qrencode")
+    if qr:
+        subprocess.run([qr, "-t", "ANSIUTF8"], input=url.encode(), check=False)
+    print(f"\n  Open this on any device on your network:\n  {url}\n\n"
+          "  It shows this PC's readings and programs. It can't end or shut down anything.\n"
+          "  Whoever has the link can see them; --new-view-link makes a new one and ends the old.\n"
+          + ("" if qr else "\n  (install `qrencode` to print a QR code here)\n"))
+    return 0
+
+
+_VIEW_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CoreGauge">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%2338455C' stroke-width='6'/%3E%3Cpath d='M16 5a11 11 0 1 1-10.5 14.4' fill='none' stroke='%2322D3EE' stroke-width='6' stroke-linecap='round'/%3E%3C/svg%3E">
+<title>CoreGauge</title>
+<style>
+:root{
+  --bg:#000; --card:#0E1015; --line:#202530; --track:#38455C; --ink:#F2F5FA; --ink2:#949FB8;
+  --cpu:#22D3EE; --gpu:#A78BFA; --mem:#34D399; --disk:#FBBF24;
+  --cool:#34D399; --warm:#FBBF24; --hot:#F78C29; --danger:#F87171;
+}
+@media (prefers-color-scheme:light){
+  :root{
+    --bg:#F1F4F9; --card:#FFF; --line:#E2E7EF; --track:#E7EBF2; --ink:#11151D; --ink2:#525C70;
+    --cpu:#0891B2; --gpu:#7C3AED; --mem:#059669; --disk:#D97706;
+    --cool:#047857; --warm:#92400E; --hot:#C2410C; --danger:#B91C1C;
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:16px/1.4 Cantarell,"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
+  font-variant-numeric:tabular-nums; -webkit-font-smoothing:antialiased;
+  padding:20px 16px 28px;
+  padding:calc(20px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+}
+[hidden]{display:none!important}
+h1,h2,p{margin:0}
+.page{max-width:1120px; margin:0 auto}
+.muted{color:var(--ink2)}
+.card{background:var(--card); border:1px solid var(--line); border-radius:20px; padding:18px 20px}
+
+.top{display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px}
+.top>div{min-width:0; padding-right:16px}
+h1{font-size:26px; line-height:1.15; font-weight:800; letter-spacing:-.02em; overflow-wrap:anywhere; word-break:break-word}
+.state{flex:none; font-weight:700; padding-top:4px}
+.state::before{content:""; display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:8px; background:var(--ink2)}
+.state.live::before{background:var(--cool)}
+.state.lost::before{background:var(--danger)}
+.notice{margin-bottom:14px}
+.notice h2{font-size:18px; margin-bottom:4px}
+.stale{opacity:.45}
+
+.parts{display:grid; grid-template-columns:1fr; grid-gap:14px}
+.part h2,.panel h2{font-size:18px; font-weight:700}
+.part .muted{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.read{display:flex; justify-content:space-between; align-items:center; margin:6px 0 2px}
+.temp{font-size:68px; line-height:1; font-weight:800; letter-spacing:-.04em}
+.temp small{font-size:.42em; font-weight:700; letter-spacing:0; margin-left:2px}
+.temp.none{font-size:17px; font-weight:400; letter-spacing:0; color:var(--ink2); line-height:1.35}
+.word{font-weight:700; margin-top:6px}
+.ring{position:relative; width:118px; height:118px; flex:none}
+.ring svg{display:block; width:100%; height:100%; transform:rotate(-90deg)}
+.ring circle{fill:none; stroke-width:11; stroke:var(--track)}
+.ring .arc{stroke-linecap:round; transition:stroke-dashoffset .6s ease-out}
+.ring div{position:absolute; top:0; left:0; right:0; bottom:0; display:flex; flex-direction:column; align-items:center; justify-content:center; line-height:1.1}
+.ring b{font-size:27px}
+.ring span{font-size:14px; color:var(--ink2)}
+.bar{height:6px; border-radius:3px; background:var(--track); overflow:hidden; margin-top:8px}
+.bar i{display:block; height:100%; border-radius:3px; transition:width .6s ease-out}
+.pair{display:flex; justify-content:space-between}
+.pair b{font-weight:700}
+.vram{margin-top:12px}
+.part:last-child:nth-child(odd){grid-column:1/-1}
+#membar{background:var(--mem)}
+#diskbar{background:var(--disk)}
+#diskio{margin-top:5px}
+
+.rest{display:grid; grid-template-columns:1fr; margin-top:14px}
+.rest>div{padding:12px 0; border-top:1px solid var(--line)}
+.rest>div:first-child{border-top:0; padding-top:0}
+.rest>div:last-child{padding-bottom:0}
+
+.panel{margin-top:14px}
+.tools{display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; margin:-4px 0 6px}
+.tools h2{margin:6px 16px 6px 0}
+.seg{display:inline-flex; border:1px solid var(--line); border-radius:12px; padding:3px; margin:4px 0 4px 8px}
+.seg:first-child{margin-left:0}
+button{font:inherit; color:inherit; background:none; border:0; cursor:pointer; -webkit-tap-highlight-color:transparent}
+.seg button{padding:6px 12px; border-radius:9px; color:var(--ink2); min-height:36px}
+.seg button[aria-pressed=true]{background:var(--track); color:var(--ink); font-weight:700}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--cpu); outline-offset:2px}
+.keys{display:flex}
+.keys span{margin-right:18px}
+.keys i{display:inline-block; width:16px; height:0; border-top:2px solid; vertical-align:middle; margin-right:7px}
+.plot{position:relative; height:220px; margin-top:6px; touch-action:pan-y}
+.plot svg{display:block; width:100%; height:100%; border-radius:6px}
+.plot text{fill:var(--ink2); font-size:13px}
+.plot .grid{stroke:var(--line); stroke-width:1; shape-rendering:crispEdges}
+.plot .ln{fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round}
+.plot .hair{stroke:var(--ink2); stroke-width:1}
+.plot .dot{stroke:var(--card); stroke-width:2}
+.tip{position:absolute; top:4px; pointer-events:none; background:var(--card); border:1px solid var(--track); border-radius:10px; padding:7px 11px; font-size:14px; white-space:nowrap}
+.tip div{display:flex; align-items:center}
+.tip i{width:12px; border-top:2px solid; margin-right:7px}
+.tip b{margin-right:6px}
+.peak{margin-top:8px}
+
+table{width:100%; border-collapse:collapse; margin-top:4px; table-layout:fixed}
+th,td{text-align:right; padding:9px 0 9px 10px; font-weight:400; white-space:nowrap}
+th:first-child,td:first-child{text-align:left; padding-left:0; width:40%; overflow:hidden; text-overflow:ellipsis}
+td{border-top:1px solid var(--line)}
+th{padding:0 0 4px}
+th button{padding:8px 0 8px 10px; color:var(--ink2); min-height:36px}
+th:first-child{color:var(--ink2)}
+th[aria-sort] button{color:var(--ink); font-weight:700}
+.more{margin-top:8px; padding:9px 0; color:var(--cpu); font-weight:700}
+.foot{margin-top:18px; color:var(--ink2); font-size:14px}
+
+@media (max-width:539px){
+  .plot{height:190px}
+  .seg{margin-left:0; margin-right:8px}
+  .c-gpu{display:none}
+  th,td,th button{padding-left:6px}
+  th:first-child,td:first-child{width:34%}
+  table{font-size:15px}
+}
+@media (min-width:640px){
+  body{padding-left:24px; padding-right:24px}
+  .parts{grid-template-columns:1fr 1fr}
+  .temp{font-size:84px}
+  .ring{width:132px; height:132px}
+  .rest{grid-template-columns:1fr 1fr 1fr}
+  .rest>div{border-top:0; border-left:1px solid var(--line); padding:0 20px}
+  .rest>div:first-child{border-left:0; padding-left:0}
+  .rest>div:last-child{padding-right:0}
+}
+@media (min-width:1000px){
+  h1{font-size:32px}
+  .temp{font-size:112px}
+  .ring{width:156px; height:156px}
+  .ring b{font-size:34px}
+}
+@media (prefers-reduced-motion:reduce){.ring .arc,.bar i{transition:none}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div><h1 id="pc">CoreGauge</h1><p id="sys" class="muted"></p></div>
+    <p id="state" class="state" role="status">Connecting</p>
+  </header>
+  <div id="notice" class="card notice" role="alert" hidden><h2 id="nh"></h2><p id="nt" class="muted"></p></div>
+  <main id="main" hidden>
+    <div id="parts" class="parts"></div>
+    <div class="card rest">
+      <div><div class="pair"><b>Memory</b><span id="mem"></span></div><div class="bar"><i id="membar"></i></div></div>
+      <div><div class="pair"><b>Disk</b><span id="disk"></span></div><div class="bar"><i id="diskbar"></i></div><p id="diskio" class="muted"></p></div>
+      <div><div class="pair"><b>Network</b></div><div class="pair"><span class="muted">Down</span><span id="down"></span></div><div class="pair"><span class="muted">Up</span><span id="up"></span></div></div>
+    </div>
+    <section id="hist" class="card panel" hidden>
+      <div class="tools">
+        <h2>History</h2>
+        <div>
+          <span class="seg" id="ranges" role="group" aria-label="Time range"></span>
+          <span class="seg" id="kinds" role="group" aria-label="Reading"></span>
+        </div>
+      </div>
+      <p id="keys" class="keys muted"></p>
+      <div id="plot" class="plot"></div>
+      <p id="peak" class="peak muted"></p>
+    </section>
+    <section class="card panel">
+      <h2>Programs</h2>
+      <table>
+        <thead><tr id="cols"></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <button id="more" class="more" type="button" hidden></button>
+    </section>
+  </main>
+  <p class="foot">View only. Nobody can end a program or shut the PC down from this page.</p>
+</div>
+<script>
+/* Written for old browsers on purpose: a retired iPad on a desk is a normal place for this page. */
+(function(){
+"use strict";
+var KEY_NAME = "coregauge.viewKey", SVG = "http://www.w3.org/2000/svg";
+var MIN = 60000, HOUR = 3600000, STEP = 15000;
+function $(id){ return document.getElementById(id); }
+function css(name){ return "var(--" + name + ")"; }
+function num(v){ return typeof v === "number" && isFinite(v); }
+/* Program and PC names come from the PC, so they only ever go in as text. */
+function el(tag, cls, text){
+  var e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text !== undefined) e.textContent = text;
+  return e;
+}
+function svg(tag, attrs, parent){
+  var e = document.createElementNS(SVG, tag);
+  for(var k in attrs) e.setAttribute(k, attrs[k]);
+  if(parent) parent.appendChild(e);
+  return e;
+}
+function put(node, text){ if(node.textContent !== text) node.textContent = text; }
+
+/* ---- number formats, the same as in the apps ---- */
+function pct(v){ return Math.floor(v + .5) + "%"; }
+function gb(v){ return v.toFixed(1) + " GB"; }
+function mbs(v){ return v >= 1000 ? (v / 1000).toFixed(1) + " GB/s" : v.toFixed(0) + " MB/s"; }
+function kbs(v){ return v >= 1024 ? (v / 1024).toFixed(1) + " MB/s" : v.toFixed(0) + " KB/s"; }
+function mb(v){ return v >= 1024 ? (v / 1024).toFixed(1) + " GB" : v.toFixed(0) + " MB"; }
+function size(used, total){
+  return total >= 1000 ? (used / 1024).toFixed(2) + " of " + (total / 1024).toFixed(1) + " TB"
+                       : used.toFixed(1) + " of " + total.toFixed(1) + " GB";
+}
+function uptime(s){
+  var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + "d " : "") + (d || h ? h + "h " : "") + m + "m";
+}
+function clock(ms, seconds){
+  var o = {hour: "numeric", minute: "2-digit"};
+  if(seconds) o.second = "2-digit";
+  return new Date(ms).toLocaleTimeString([], o);
+}
+function heat(t){
+  return t < 55 ? ["cool", "Cool"] : t < 72 ? ["warm", "Warm"] : t < 82 ? ["hot", "Hot"] : ["danger", "Very hot"];
+}
+
+/* ---- the key: it follows the # in the link, which browsers never send to a server ---- */
+var key = "";
+function readKey(){
+  var m = /[#&]k=([A-Za-z0-9_-]+)/.exec(location.hash);
+  if(m) return m[1];
+  try { return localStorage.getItem(KEY_NAME) || ""; } catch(e){ return ""; }
+}
+function get(path, done){
+  var x = new XMLHttpRequest();
+  x.open("GET", path);
+  x.timeout = 8000;
+  x.setRequestHeader("X-CoreGauge-View-Key", key);
+  x.onload = function(){
+    var data = null;
+    try { data = JSON.parse(x.responseText); } catch(e){}
+    done(x.status, data);
+  };
+  x.onerror = x.ontimeout = function(){ done(0, null); };
+  x.send();
+}
+
+/* ---- readings ---- */
+var pcName = "", pcTime = 0, lastAt = 0, snap = null;
+function notice(title, text){
+  $("notice").hidden = !title;
+  put($("nh"), title || "");
+  put($("nt"), text || "");
+}
+function state(text, cls){ put($("state"), text); $("state").className = "state " + (cls || ""); }
+
+var cards = [];
+function makeCard(color){
+  var c = {root: el("section", "card part")};
+  c.title = c.root.appendChild(el("h2"));
+  c.sub = c.root.appendChild(el("p", "muted"));
+  var read = c.root.appendChild(el("div", "read")), left = read.appendChild(el("div"));
+  c.temp = left.appendChild(el("div", "temp"));
+  c.word = left.appendChild(el("div", "word"));
+  var ring = read.appendChild(el("div", "ring")), s = svg("svg", {viewBox: "0 0 118 118", "aria-hidden": "true"}, ring);
+  svg("circle", {cx: 59, cy: 59, r: 53.5}, s);
+  c.arc = svg("circle", {cx: 59, cy: 59, r: 53.5, "class": "arc"}, s);
+  c.len = 2 * Math.PI * 53.5;
+  c.arc.style.stroke = css(color);
+  c.arc.style.strokeDasharray = c.len;
+  c.arc.style.strokeDashoffset = c.len;
+  var mid = ring.appendChild(el("div"));
+  c.load = mid.appendChild(el("b"));
+  mid.appendChild(el("span", "", "load"));
+  c.vram = c.root.appendChild(el("div", "vram"));
+  var p = c.vram.appendChild(el("div", "pair"));
+  p.appendChild(el("span", "muted", "VRAM"));
+  c.vramText = p.appendChild(el("span"));
+  c.vramBar = c.vram.appendChild(el("div", "bar")).appendChild(el("i"));
+  c.vramBar.style.background = css(color);
+  return c;
+}
+function fillCard(c, title, sub, part){
+  put(c.title, title);
+  put(c.sub, sub);
+  var t = part.temperature, use = num(part.usage) ? Math.max(0, Math.min(100, part.usage)) : 0;
+  if(num(t)){
+    var h = heat(t);
+    if(c.temp.className !== "temp" || !c.unit){
+      c.temp.className = "temp";
+      c.temp.textContent = "";
+      c.deg = c.temp.appendChild(document.createTextNode(""));
+      c.unit = c.temp.appendChild(el("small", "", "\u00b0C"));
+    }
+    c.deg.nodeValue = t.toFixed(0);
+    c.temp.style.color = css(h[0]);
+    put(c.word, h[1]);
+  } else {
+    c.unit = null;
+    c.temp.className = "temp none";
+    c.temp.style.color = "";
+    put(c.temp, "Temperature n/a");
+    put(c.word, "");
+  }
+  put(c.load, pct(use));
+  /* A round cap still paints at 0, so the arc goes away instead. */
+  c.arc.style.opacity = use < .5 ? 0 : 1;
+  c.arc.style.strokeDashoffset = c.len * (1 - use / 100);
+  c.vram.hidden = !(part.memoryTotalGB > 0);
+  if(!c.vram.hidden){
+    put(c.vramText, size(part.memoryUsedGB, part.memoryTotalGB));
+    c.vramBar.style.width = Math.min(100, part.memoryUsedGB / part.memoryTotalGB * 100) + "%";
+  }
+}
+function gpusOf(s){
+  var list = s.gpus && s.gpus.length ? s.gpus : [s.gpu], out = [];
+  for(var i = 0; i < list.length; i++) if(list[i]) out.push(list[i]);
+  return out;
+}
+function render(s){
+  var cpu = s.cpu || {}, gpus = gpusOf(s), i, c;
+  pcName = s.pcName || "This PC";
+  put($("pc"), pcName);
+  put($("sys"), (s.osVersion || "") + (num(s.uptime) ? ", on for " + uptime(s.uptime) : ""));
+  while(cards.length < gpus.length + 1){
+    c = makeCard(cards.length ? "gpu" : "cpu");
+    $("parts").appendChild(c.root);
+    cards.push(c);
+  }
+  while(cards.length > gpus.length + 1) $("parts").removeChild(cards.pop().root);
+  fillCard(cards[0], "CPU", (cpu.cores ? cpu.cores + " threads" : "") + (num(cpu.clockSpeed) ? " at " + (cpu.clockSpeed / 1000).toFixed(1) + " GHz" : ""), cpu);
+  for(i = 0; i < gpus.length; i++)
+    fillCard(cards[i + 1], gpus.length > 1 ? "GPU " + (i + 1) : "GPU", gpus[i].name + (num(gpus[i].powerW) ? ", " + gpus[i].powerW.toFixed(0) + " W" : ""), gpus[i]);
+
+  var m = s.memory || {}, d = s.disk || {}, n = s.network || {};
+  put($("mem"), size(m.usedGB || 0, m.totalGB || 0));
+  $("membar").style.width = (m.totalGB ? m.usedGB / m.totalGB * 100 : 0) + "%";
+  put($("disk"), size(d.usedGB || 0, d.totalGB || 0));
+  $("diskbar").style.width = (d.totalGB ? d.usedGB / d.totalGB * 100 : 0) + "%";
+  put($("diskio"), "Reading " + mbs(d.readMBs || 0) + ", writing " + mbs(d.writeMBs || 0));
+  put($("down"), kbs(n.downloadKBs || 0));
+  put($("up"), kbs(n.uploadKBs || 0));
+
+  var hot = gpus.length && num(gpus[0].temperature) ? "GPU " + gpus[0].temperature.toFixed(0) + "\u00b0C, "
+          : num(cpu.temperature) ? "CPU " + cpu.temperature.toFixed(0) + "\u00b0C, " : "";
+  document.title = hot + pcName;
+  renderRows();
+}
+
+/* ---- programs ---- */
+var COLS = [
+  {id: "cpu", name: "CPU", get: function(p){ return p.cpuUsage; }, fmt: function(v){ return v.toFixed(1) + "%"; }},
+  {id: "mem", name: "Memory", get: function(p){ return p.memoryMB; }, fmt: mb},
+  {id: "vram", name: "VRAM", get: function(p){ return num(p.vramMB) ? p.vramMB : p.gpuMemoryMB; }, fmt: mb},
+  {id: "gpu", name: "GPU", get: function(p){ return p.gpuUtilPercent; }, fmt: function(v){ return v.toFixed(1) + "%"; }}
+];
+var sortCol = COLS[0], showAll = false, FEW = 12;
+COLS.forEach(function(c){
+  c.th = el("th", "c-" + c.id);
+  c.th.scope = "col";
+  var b = c.th.appendChild(el("button", "", c.name));
+  b.type = "button";
+  b.title = "Sort by " + c.name;
+  b.onclick = function(){ sortCol = c; renderRows(); };
+});
+(function(){
+  var th = $("cols").appendChild(el("th", "", "Name"));
+  th.scope = "col";
+  COLS.forEach(function(c){ $("cols").appendChild(c.th); });
+})();
+$("more").onclick = function(){ showAll = !showAll; renderRows(); };
+function renderRows(){
+  if(!snap) return;
+  var list = (snap.processes || []).slice(), body = $("rows"), i;
+  var has = {};
+  COLS.forEach(function(c){
+    has[c.id] = c.id === "cpu" || c.id === "mem" || list.some(function(p){ return num(c.get(p)); });
+    c.th.hidden = !has[c.id];
+    if(c === sortCol) c.th.setAttribute("aria-sort", "descending"); else c.th.removeAttribute("aria-sort");
+  });
+  list.sort(function(a, b){
+    var x = sortCol.get(a), y = sortCol.get(b);
+    return (num(y) ? y : -1) - (num(x) ? x : -1);
+  });
+  var shown = showAll ? list : list.slice(0, FEW);
+  while(body.children.length > shown.length) body.removeChild(body.lastChild);
+  while(body.children.length < shown.length){
+    var tr = body.appendChild(el("tr"));
+    tr.appendChild(el("td"));
+    COLS.forEach(function(c){ tr.appendChild(el("td", "c-" + c.id)); });
+  }
+  shown.forEach(function(p, r){
+    var td = body.children[r].children;
+    put(td[0], p.name || "");
+    td[0].title = p.name || "";
+    for(i = 0; i < COLS.length; i++){
+      var v = COLS[i].get(p);
+      td[i + 1].hidden = !has[COLS[i].id];
+      put(td[i + 1], num(v) ? COLS[i].fmt(v) : "\u2013");
+    }
+  });
+  $("more").hidden = list.length <= FEW;
+  put($("more"), showAll ? "Show fewer" : "Show all " + list.length);
+}
+
+/* ---- history ---- */
+var RANGES = [{name: "1 h", say: "hour", ms: HOUR}, {name: "6 h", say: "6 hours", ms: 6 * HOUR}, {name: "24 h", say: "24 hours", ms: 24 * HOUR}];
+var KINDS = [{name: "Temperature", cpu: 1, gpu: 2, unit: "\u00b0C"}, {name: "Load", cpu: 3, gpu: 4, unit: "%"}];
+var SERIES = [{id: "cpu", name: "CPU"}, {id: "gpu", name: "GPU"}];
+var range = RANGES[0], kind = null, samples = [], loadedMs = 0, loading = 0, histAt = 0, view = null;
+function segment(box, items, current, pick){
+  box.textContent = "";
+  items.forEach(function(it){
+    var b = box.appendChild(el("button", "", it.name));
+    b.type = "button";
+    b.setAttribute("aria-pressed", it === current() ? "true" : "false");
+    b.onclick = function(){
+      pick(it);
+      for(var i = 0; i < box.children.length; i++) box.children[i].setAttribute("aria-pressed", items[i] === current() ? "true" : "false");
+    };
+  });
+}
+function iso(ms){ return new Date(ms).toISOString(); }
+/* Ask for `want` ms of history, or only for what is new since the last sample. */
+function loadHistory(want){
+  if(!pcTime) return;
+  var fresh = want > loadedMs, got = [], run = ++loading;
+  var from = fresh ? pcTime - want : samples.length ? samples[samples.length - 1][0] : pcTime - want;
+  histAt = Date.now();
+  if(fresh) $("plot").style.opacity = .5;
+  (function page(query){
+    get("/history?limit=2000&" + query, function(code, d){
+      if(run !== loading) return;
+      if(code !== 200 || !d || !d.samples){
+        $("plot").style.opacity = "";
+        if(code === 404) $("hist").hidden = true;   /* history is off on this PC */
+        return;
+      }
+      d.samples.forEach(function(s){ got.push([Date.parse(s.t), s.cpuTemp, s.gpuTemp, s.cpuUsage, s.gpuUsage]); });
+      if(d.nextCursor) return page("cursor=" + encodeURIComponent(d.nextCursor));
+      samples = fresh ? got : samples.concat(got);
+      if(fresh) loadedMs = want;
+      while(samples.length && samples[0][0] < pcTime - loadedMs) samples.shift();
+      $("plot").style.opacity = "";
+      if(!kind) kind = samples.some(function(s){ return num(s[1]) || num(s[2]); }) ? KINDS[0] : KINDS[1];
+      $("hist").hidden = !samples.length;
+      segment($("kinds"), KINDS, function(){ return kind; }, function(k){ kind = k; draw(); });
+      draw();
+    });
+  })("since=" + encodeURIComponent(iso(from)));
+}
+segment($("ranges"), RANGES, function(){ return range; }, function(r){
+  range = r;
+  if(r.ms > loadedMs) loadHistory(r.ms); else draw();
+});
+/* One point for each few pixels. It keeps the highest value, so a short peak never disappears. */
+function points(col, from, bucket){
+  var out = [], cur = null;
+  samples.forEach(function(s){
+    if(s[0] < from || !num(s[col])) return;
+    var b = Math.floor(s[0] / bucket);
+    if(cur && cur.b === b){ if(s[col] > cur.v){ cur.v = s[col]; cur.t = s[0]; } return; }
+    cur = {b: b, t: s[0], v: s[col]};
+    out.push(cur);
+  });
+  return out;
+}
+function draw(){
+  var box = $("plot"), w = box.clientWidth, h = box.clientHeight;
+  view = null;
+  box.textContent = "";
+  if(!w || !kind || $("hist").hidden) return;
+  var end = Math.max(pcTime, samples.length ? samples[samples.length - 1][0] : 0), from = end - range.ms;
+  var bucket = Math.max(STEP, range.ms / Math.min(300, w / 2)), all = [], keys = $("keys"), peaks = [];
+  var lines = SERIES.map(function(s){ return {s: s, pts: points(kind[s.id], from, bucket)}; }).filter(function(l){ return l.pts.length; });
+  keys.textContent = "";
+  lines.forEach(function(l){
+    var k = keys.appendChild(el("span")), top = l.pts[0];
+    k.appendChild(el("i")).style.borderColor = css(l.s.id);
+    k.appendChild(document.createTextNode(l.s.name));
+    l.pts.forEach(function(p){ all.push(p.v); if(p.v > top.v) top = p; });
+    peaks.push(l.s.name + " " + top.v.toFixed(0) + kind.unit + " at " + clock(top.t));
+  });
+  put($("peak"), lines.length ? "Highest in the last " + range.say + ": " + peaks.join(", ")
+                              : "No " + kind.name.toLowerCase() + " readings in the last " + range.say);
+  if(!lines.length) return;
+
+  var lo = 0, hi = 100, step = 25;
+  if(kind === KINDS[0]){
+    lo = Math.floor((Math.min.apply(null, all) - 2) / 10) * 10;
+    hi = Math.ceil((Math.max.apply(null, all) + 2) / 10) * 10;
+    if(hi - lo < 30) hi = lo + 30;
+    step = hi - lo > 50 ? 20 : 10;
+    hi = lo + Math.ceil((hi - lo) / step) * step;
+  }
+  var L = 44, R = w - 8, T = 10, B = h - 26;
+  function X(t){ return L + (t - from) / range.ms * (R - L); }
+  function Y(v){ return B - (v - lo) / (hi - lo) * (B - T); }
+  var s = svg("svg", {viewBox: "0 0 " + w + " " + h, role: "img", tabindex: 0, "aria-label": $("peak").textContent}, box);
+  for(var v = lo; v <= hi; v += step){
+    svg("line", {x1: L, x2: R, y1: Math.round(Y(v)) + .5, y2: Math.round(Y(v)) + .5, "class": "grid"}, s);
+    svg("text", {x: L - 8, y: Y(v) + 4.5, "text-anchor": "end"}, s).textContent = v + (kind.unit === "%" ? "%" : "\u00b0");
+  }
+  var every = range.ms / 4 * (w < 420 ? 2 : 1), shift = new Date(end).getTimezoneOffset() * MIN;
+  if(range.ms === 6 * HOUR) every = w < 420 ? 2 * HOUR : HOUR;
+  for(var t = Math.ceil((from - shift) / every) * every + shift; t <= end; t += every){
+    var x = X(t), anchor = x < L + 26 ? "start" : x > R - 26 ? "end" : "middle";
+    svg("text", {x: x, y: h - 6, "text-anchor": anchor}, s).textContent = clock(t);
+  }
+  lines.forEach(function(l){
+    var d = "", prev = null;
+    l.pts.forEach(function(p){
+      /* The PC was off or asleep: leave a gap instead of drawing across it. */
+      var joined = prev && p.t - prev.t <= Math.max(4 * STEP, 2.5 * bucket);
+      d += (joined ? "L" : prev ? "h.01M" : "M") + X(p.t).toFixed(1) + " " + Y(p.v).toFixed(1);
+      prev = p;
+    });
+    svg("path", {d: d + "h.01", "class": "ln"}, s).style.stroke = css(l.s.id);
+  });
+  var hover = svg("g", {}, s), tip = box.appendChild(el("div", "tip"));
+  tip.hidden = true;
+  view = {lines: lines, X: X, Y: Y, from: from, L: L, R: R, T: T, B: B, w: w, hover: hover, tip: tip, t: null};
+}
+function nearest(pts, t){
+  var best = pts[0];
+  pts.forEach(function(p){ if(Math.abs(p.t - t) < Math.abs(best.t - t)) best = p; });
+  return best;
+}
+function point(t){
+  if(!view) return;
+  view.hover.textContent = "";
+  view.tip.hidden = t === null;
+  view.t = t;
+  if(t === null) return;
+  var at = null;
+  view.lines.forEach(function(l){ var p = nearest(l.pts, t); if(at === null || Math.abs(p.t - t) < Math.abs(at - t)) at = p.t; });
+  view.t = at;
+  var x = view.X(at);
+  svg("line", {x1: x, x2: x, y1: view.T, y2: view.B, "class": "hair"}, view.hover);
+  view.tip.textContent = "";
+  view.tip.appendChild(el("div", "muted", clock(at)));
+  view.lines.forEach(function(l){
+    var p = nearest(l.pts, at);
+    if(Math.abs(p.t - at) > Math.max(4 * STEP, range.ms / 100)) return;
+    svg("circle", {cx: x, cy: view.Y(p.v), r: 5, "class": "dot"}, view.hover).style.fill = css(l.s.id);
+    var row = view.tip.appendChild(el("div"));
+    row.appendChild(el("i")).style.borderColor = css(l.s.id);
+    row.appendChild(el("b", "", p.v.toFixed(0) + kind.unit));
+    row.appendChild(el("span", "muted", l.s.name));
+  });
+  var tw = view.tip.offsetWidth;
+  view.tip.style.left = Math.max(0, x + 12 + tw > view.w ? x - 12 - tw : x + 12) + "px";
+}
+(function(){
+  var box = $("plot");
+  function at(clientX){
+    if(!view) return;
+    var x = clientX - box.getBoundingClientRect().left;
+    point(view.from + (Math.max(view.L, Math.min(view.R, x)) - view.L) / (view.R - view.L) * range.ms);
+  }
+  box.addEventListener("mousemove", function(e){ at(e.clientX); });
+  box.addEventListener("mouseleave", function(){ point(null); });
+  box.addEventListener("touchstart", function(e){ at(e.touches[0].clientX); });
+  box.addEventListener("touchmove", function(e){ at(e.touches[0].clientX); });
+  box.addEventListener("keydown", function(e){
+    if(!view) return;
+    var step = range.ms / 60, last = view.from + range.ms;
+    if(e.key === "ArrowLeft") point(Math.max(view.from, (view.t === null ? last : view.t) - step));
+    else if(e.key === "ArrowRight") point(Math.min(last, (view.t === null ? view.from : view.t) + step));
+    else if(e.key === "Escape") point(null);
+    else return;
+    e.preventDefault();
+  });
+  var wait = 0;
+  window.addEventListener("resize", function(){ clearTimeout(wait); wait = setTimeout(draw, 150); });
+})();
+
+/* ---- keep asking, but only while someone is looking ---- */
+var timer = 0, busy = false, fails = 0;
+function next(ms){ clearTimeout(timer); if(!document.hidden) timer = setTimeout(poll, ms); }
+function poll(){
+  if(busy) return;
+  busy = true;
+  var used = key;
+  get("/snapshot", function(code, d){
+    busy = false;
+    if(used !== key) return next(0);
+    if(code === 200 && d && d.cpu){
+      fails = 0;
+      snap = d;
+      lastAt = Date.now();
+      pcTime = Date.parse(d.timestamp) || lastAt;
+      try { localStorage.setItem(KEY_NAME, key); } catch(e){}
+      notice();
+      state("Live", "live");
+      $("main").hidden = false;
+      $("main").className = "";
+      render(d);
+      if(!loadedMs ? Date.now() - histAt > 5000 : Date.now() - histAt > 30000) loadHistory(Math.max(loadedMs, range.ms));
+      return next(1000);
+    }
+    if(code === 401){
+      try { localStorage.removeItem(KEY_NAME); } catch(e){}
+      $("main").hidden = true;
+      state("Link stopped working", "lost");
+      return notice("Get a new link", "Someone made a new link, or turned this page off. On the PC, open CoreGauge and go to Setup. The current link is under View in a browser.");
+    }
+    if(code === 503 && !snap){
+      notice("CoreGauge is starting", "The first readings take a few seconds.");
+      return next(1500);
+    }
+    fails++;
+    if(fails > 1 || !snap){
+      state("Not live", "lost");
+      $("main").className = "stale";
+      notice("Can't reach " + (pcName || "the PC"), (lastAt ? "The last reading is from " + clock(lastAt, true) + ". " : "")
+        + "The PC may be off or asleep, or this device may be on another network. This page keeps trying.");
+    }
+    next(Math.min(10000, 1000 * fails));
+  });
+}
+function start(){
+  key = readKey();
+  if(!key){
+    state("Not connected");
+    $("main").hidden = true;
+    return notice("Open this page from its link", "On the PC, open CoreGauge and go to Setup. Scan the code under View in a browser, or copy the link from there.");
+  }
+  fails = 0;
+  next(0);
+}
+document.addEventListener("visibilitychange", function(){ if(document.hidden) clearTimeout(timer); else if(key) next(0); });
+window.addEventListener("hashchange", start);
+start();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _view_page_csp(page: str) -> str:
+    """Only the page's own script and style may run, and it may only call this
+    agent, so a hostile program name can't become code."""
+    def digest(tag):
+        inner = page.split(f"<{tag}>", 1)[1].split(f"</{tag}>", 1)[0]
+        return "'sha256-" + base64.b64encode(hashlib.sha256(inner.encode("utf-8")).digest()).decode() + "'"
+    return (f"default-src 'none'; script-src {digest('script')}; style-src {digest('style')}; "
+            "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'")
+
+
+_VIEW_PAGE_BYTES = _VIEW_PAGE.encode("utf-8")
+_VIEW_PAGE_CSP = _view_page_csp(_VIEW_PAGE)
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="CoreGauge Linux Agent")
@@ -4894,6 +5663,10 @@ def main(argv=None):
                     help="list this agent's relay device tokens and exit")
     ap.add_argument("--relay-revoke", type=int, metavar="ID",
                     help="revoke the relay device token with this id and exit")
+    ap.add_argument("--view-link", action="store_true",
+                    help="print the link and QR code of the view-only browser page and exit")
+    ap.add_argument("--new-view-link", action="store_true",
+                    help="make a new link for the browser page, which ends the old one, and exit")
     args = ap.parse_args(argv)
     if args.check_update:
         status, payload = _fetch_release_update()
@@ -4917,6 +5690,8 @@ def main(argv=None):
         return 1
 
     config = load_config()
+    if args.view_link or args.new_view_link:
+        return view_link(config, renew=args.new_view_link)
     if args.relay_pair:
         return relay_pair(config)
     if args.relay_devices:

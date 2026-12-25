@@ -67,4 +67,42 @@ assert "QR unavailable" in slot.get_children()[0].get_text()
 orphan = Gtk.Box()
 ui._fill_qr(orphan, None)
 assert not orphan.get_children(), "FAIL: filled a slot whose dialog closed"
-print("test_agent_async: 3 passed")
+
+# 4. browser link: the agent is asked off the main loop, a reason lands under the button
+class _Client:
+    host, port = "10.0.0.5", 8770
+
+    def view_key(self, renew=False):
+        time.sleep(1.0)
+        if self.fail:
+            raise core.AgentError(409, "off", "turned off")
+        return "new" if renew else "old"
+
+
+ui._view_status_lbl = Gtk.Label()
+ui._qr_png = lambda url: None
+client, box3, slot3 = _Client(), Gtk.Box(), Gtk.Box()
+box3.add(slot3)
+btn = Gtk.Button(label="Show link")
+slot3.add(btn)
+client.fail = True
+t0 = time.monotonic()
+ui._view_link(slot3, client, btn)
+assert time.monotonic() - t0 < 0.2, "FAIL: _view_link blocked the main loop"
+assert not btn.get_sensitive(), "FAIL: a second click could start a second request"
+assert pump(lambda: "turned off" in ui._view_status_lbl.get_text()), "FAIL: no reason shown"
+assert btn.get_sensitive(), "FAIL: the button stayed off after a failure"
+
+
+def labels(widget):
+    if isinstance(widget, Gtk.Label):
+        return [widget.get_text()]
+    return [t for c in widget.get_children() for t in labels(c)] if isinstance(widget, Gtk.Container) else []
+
+
+client.fail = False
+ui._view_link(slot3, client, btn)
+assert pump(lambda: "http://10.0.0.5:8770/#k=old" in labels(slot3)), labels(slot3)
+assert "Make a new link" in labels(slot3) and "Show link" not in labels(slot3)
+ui._fill_view_link(Gtk.Box(), client, "http://x", None, False)  # settings closed: no crash
+print("test_agent_async: 4 passed")

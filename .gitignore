@@ -37,3 +37,5 @@ Thumbs.db
 .idea/
 # relay agent secret (per-machine)
 relay_secret.json
+# browser page key (per-machine)
+view_key.json

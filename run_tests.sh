@@ -113,6 +113,7 @@ isolated)
   run adversarial2 300 python3 test_adversarial2.py
   run adversarial3 300 python3 test_adversarial3.py
   run power_schedule 120 python3 test_power_schedule.py
+  run view_page 120 python3 test_view_page.py
   ;;
 supervisor)
   run supervisor_stop 120 python3 test_supervisor.py
