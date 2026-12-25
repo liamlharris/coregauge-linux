@@ -158,13 +158,16 @@ bad = [p for p in procs if not (isinstance(p["pid"], int) and p["pid"] > 0
        and is_num(p["memoryMB"]) and p["memoryMB"] >= 0
        and (p.get("gpuMemoryMB") is None
             or (is_num(p["gpuMemoryMB"]) and p["gpuMemoryMB"] >= 0))
+       and (p.get("vramMB") is None or (is_num(p["vramMB"]) and p["vramMB"] >= 0))
        and (p.get("gpuUtilPercent") is None
             or (is_num(p["gpuUtilPercent"]) and 0 <= p["gpuUtilPercent"] <= 100))
        and isinstance(p["isSystem"], bool))]
 check("process entry schema", not bad, bad[:2])
-# 2026-12-13 wire evolution: gpuMemoryMB + gpuUtilPercent joined ProcessDTO.
+# 2026-12-13 wire evolution: gpuMemoryMB + gpuUtilPercent joined ProcessDTO;
+# vramMB on 2026-12-25.
 check("process keys exact", all(set(p) == {"pid", "name", "cpuUsage", "memoryMB",
-                                           "gpuMemoryMB", "gpuUtilPercent", "isSystem"}
+                                           "gpuMemoryMB", "vramMB", "gpuUtilPercent",
+                                           "isSystem"}
                                 for p in procs))
 
 # ---------- 4. rates/uptime move between samples ----------
