@@ -35,7 +35,7 @@ Monitoring and control on your own network are free, with no account and no ads.
 ## Good to know before you install
 
 - **AMD and Intel GPUs:** support is new and was tested with simulated cards only. If yours reads wrong, please [open an issue](https://github.com/liamlharris/coregauge-linux/issues).
-- **Restart and shutdown follow your system's own rules.** On a server where nobody is signed in, most distributions refuse them to a normal user unless you allow it, for example with a polkit rule.
+- **Restart and shutdown follow your system's own rules.** On a server where nobody is signed in, most distributions refuse them to a normal user. CoreGauge then tells you so, and you can [allow it](#allow-restart-and-shutdown-on-a-server).
 - **Relay:** the agent keeps an encrypted connection to our relay so access from a phone away from home can work. Set `relayEnabled` to `false` in `config.json` to turn it off. The [privacy policy](https://coregauge.app/privacy.html) says what the relay stores.
 
 Questions? See [support](https://coregauge.app/support.html). The rest of this page is the full reference.
@@ -190,6 +190,38 @@ python3 supervise_agent.py  # auto-restarts agent.py if it crashes
 First run prints the LAN URL and writes the token into `config.json`
 (`chmod 600`). Clients send it as the `X-Pulse-Token` header.
 
+### Allow restart and shutdown on a server
+
+Most distributions let a normal user turn the machine off without a password
+only while signed in at the machine itself. Being signed in over SSH doesn't
+count. On a server CoreGauge therefore answers that the system refused.
+
+To allow it, run this as the user who installed CoreGauge. It adds a polkit
+rule for that user:
+
+```bash
+sudo tee /etc/polkit-1/rules.d/50-coregauge-power.rules >/dev/null <<RULE
+polkit.addRule(function(action, subject) {
+  var allowed = [
+    "org.freedesktop.login1.power-off",
+    "org.freedesktop.login1.power-off-multiple-sessions",
+    "org.freedesktop.login1.reboot",
+    "org.freedesktop.login1.reboot-multiple-sessions"
+  ];
+  if (subject.user == "$USER" && allowed.indexOf(action.id) >= 0) {
+    return polkit.Result.YES;
+  }
+});
+RULE
+```
+
+- The rule covers everything that runs as that user, not only CoreGauge.
+  Delete the file to undo it.
+- Before you shut down a server from another place, make sure that you can turn
+  it on again.
+- Ubuntu 22.04 has an older polkit (0.105) that doesn't read this kind of rule.
+- To never allow it, set `enablePower` to `false` in `config.json`.
+
 ## Config (`config.json`, next to agent.py)
 
 | Key | Default | Meaning |
@@ -239,7 +271,9 @@ token): the agent falls back to in-memory defaults and logs it.
   resolve to exactly one 200 via a start-ticks registry.
 - Power actions schedule via `systemd-run --on-active` (survives agent
   restarts; cancel = stop the transient unit) with a detached
-  `sleep`+`shutdown` fallback when systemd-run is unavailable. Cancel state
+  `sleep`+`shutdown` fallback when systemd-run is unavailable or refused. Before
+  the fallback the agent asks systemd-logind whether this user may do it, and
+  answers `"ok": false` with the reason if not. Cancel state
   persists in `power_state.json` so a restarted agent can still cancel a
   pending fallback sleeper.
 - Everything sensitive lands in `agent.log` with the client IP.
@@ -270,7 +304,7 @@ python3 test_soak.py               # long-run stability (slow)
 `test_*.py` batteries that spawn isolated agents copy `agent.py` into a
 temp dir and pick their own port; none of them can touch a real power
 action (the power endpoint is only ever called with `action="cancel"` in
-tests, and `PULSE_SHUTDOWN_BIN`/`PULSE_SYSTEMD_RUN_BIN`/`PULSE_SYSTEMCTL_BIN`
+tests, and `PULSE_SHUTDOWN_BIN`/`PULSE_SYSTEMD_RUN_BIN`/`PULSE_SYSTEMCTL_BIN`/`PULSE_BUSCTL_BIN`
 env hooks point it at stubs).
 
 Groups + persistence: `./run_tests.sh [unit|isolated|live|supervisor|soak|all]`

@@ -372,6 +372,11 @@ Body: `{"action": "shutdown" | "restart" | "cancel"}`
   carries NO `delaySeconds`, and cancel-SUCCESS carries `delaySeconds: 0` —
   app clients must decode all four fields as optional (pinned by
   `test_wire_shapes.py`).
+→ the system would refuse it (Linux: systemd-logind says no, which is usual on
+  a server where nobody is signed in): the same ok:false shape with
+  `"returncode": 1` and the reason in `detail`, and nothing is scheduled. Where
+  logind can't be asked, the action is scheduled and a later refusal is only in
+  `agent.log`.
 → 400 unknown action; 500 if the OS command itself could not run.
 - Gated by `enablePower` in config (403 when disabled).
 - shutdown/restart schedule the OS power command with a configurable delay

@@ -1,7 +1,7 @@
 """Isolated stub-based tests for /power scheduling, fallback sleeper & double request.
 
-Uses PULSE_SHUTDOWN_BIN / PULSE_SYSTEMD_RUN_BIN / PULSE_SYSTEMCTL_BIN stubs so
-real OS power commands can never execute.
+Uses PULSE_SHUTDOWN_BIN / PULSE_SYSTEMD_RUN_BIN / PULSE_SYSTEMCTL_BIN /
+PULSE_BUSCTL_BIN stubs so real OS power commands can never execute.
 """
 import argparse
 import json
@@ -57,11 +57,22 @@ def _write_stub(path, body):
     os.chmod(path, 0o755)
 
 
+def busctl_stub(path, log_path, answer):
+    """logind's reply to CanPowerOff/CanReboot; None = it can't be asked."""
+    reply = "sys.exit(1)\n" if answer is None else f"print('s \"{answer}\"')\n"
+    _write_stub(path,
+                f"import json, sys\n"
+                f"open({log_path!r}, 'a').write(json.dumps(['busctl'] + sys.argv[1:]) + '\\n')\n"
+                + reply)
+
+
 def make_stubs(stub_dir, log_path, systemd_ok=True):
     sd_bin = os.path.join(stub_dir, "shutdown")
     sr_bin = os.path.join(stub_dir, "systemd-run")
     sc_bin = os.path.join(stub_dir, "systemctl")
+    bc_bin = os.path.join(stub_dir, "busctl")
 
+    busctl_stub(bc_bin, log_path, "yes")
     _write_stub(
         sd_bin,
         f"import json, sys\n"
@@ -96,6 +107,7 @@ def make_stubs(stub_dir, log_path, systemd_ok=True):
         "PULSE_SHUTDOWN_BIN": sd_bin,
         "PULSE_SYSTEMD_RUN_BIN": sr_bin,
         "PULSE_SYSTEMCTL_BIN": sc_bin,
+        "PULSE_BUSCTL_BIN": bc_bin,
     }
 
 
@@ -162,6 +174,8 @@ def main():
                   for c in calls[run_at[0]:run_at[1]]), calls)
         check("shutdown -c invoked on cancel",
               ["shutdown", "-c"] in calls, calls)
+        check("a timer the system accepted needs no permission check",
+              not any(c[0] == "busctl" for c in calls), calls)
     finally:
         testkit.stop_agent(tmp, proc)
         shutil.rmtree(stub_dir, ignore_errors=True)
@@ -289,6 +303,62 @@ def main():
     finally:
         testkit.stop_agent(tmp4, proc4)
         shutil.rmtree(stub_dir4, ignore_errors=True)
+
+    # ---- Part 5: the system would refuse (a server where nobody is signed in) ----
+    stub_dir5 = tempfile.mkdtemp(prefix="pulse_pwrstub5_")
+    log5 = os.path.join(stub_dir5, "calls.jsonl")
+    env5 = make_stubs(stub_dir5, log5, systemd_ok=False)
+    tmp5, proc5 = testkit.start_agent(
+        args.agent, PORT, TOKEN, prefix="pulse_pwrs5_",
+        config={"enablePower": True, "powerDelaySeconds": 1}, env=env5)
+    try:
+        state_path = os.path.join(tmp5, "power_state.json")
+        os.makedirs(os.path.join(tmp5, "history"), exist_ok=True)
+        asked_path = os.path.join(tmp5, "history", "power-asked")
+        for answer in ("challenge", "no", "na", "inhibitor-blocked"):
+            for action, method in (("shutdown", "CanPowerOff"), ("restart", "CanReboot")):
+                open(log5, "w").close()
+                busctl_stub(env5["PULSE_BUSCTL_BIN"], log5, answer)
+                st, b = post_power(action)
+                check(f"{action} refused ({answer}) -> ok:false with a reason",
+                      st == 200 and b.get("ok") is False and b.get("action") == action
+                      and b.get("returncode") == 1 and b.get("detail")
+                      and "delaySeconds" not in b, (st, b))
+                check(f"{action} asks {method}",
+                      [c[-1] for c in read_calls(log5) if c[0] == "busctl"] == [method],
+                      read_calls(log5))
+                check(f"{action} refused ({answer}): nothing is scheduled",
+                      not os.path.exists(state_path))
+        busctl_stub(env5["PULSE_BUSCTL_BIN"], log5, "challenge")
+        st, b = post_power("shutdown")
+        check("the reason says when this is normal",
+              "nobody is signed in" in b.get("detail", ""), b)
+        time.sleep(1.5)  # past powerDelaySeconds
+        check("a refused shutdown never runs",
+              not any(c[0] == "shutdown" and "-h" in c for c in read_calls(log5)),
+              read_calls(log5))
+        check("a refused shutdown doesn't excuse the next unexpected restart",
+              not os.path.exists(asked_path))
+        text = open(os.path.join(tmp5, "agent.log"), encoding="utf-8").read()
+        check("a refusal is in the audit log with its reason",
+              "AUDIT POWER shutdown from 127.0.0.1: REFUSED" in text
+              and "CanPowerOff=challenge" in text, text[-400:])
+
+        # logind can't be asked: schedule as before, a refusal is then only logged.
+        busctl_stub(env5["PULSE_BUSCTL_BIN"], log5, None)
+        st, b = post_power("shutdown")
+        check("no answer from logind -> scheduled",
+              st == 200 and b == {"ok": True, "action": "shutdown", "delaySeconds": 1}, (st, b))
+        check("an accepted shutdown is remembered as asked for", os.path.exists(asked_path))
+        post_power("cancel")
+        os.remove(env5["PULSE_BUSCTL_BIN"])
+        st, b = post_power("restart")
+        check("no busctl -> scheduled",
+              st == 200 and b == {"ok": True, "action": "restart", "delaySeconds": 1}, (st, b))
+        post_power("cancel")
+    finally:
+        testkit.stop_agent(tmp5, proc5)
+        shutil.rmtree(stub_dir5, ignore_errors=True)
 
     print(f"\n{PASS}/{PASS + FAIL} checks passed")
     sys.exit(1 if FAIL else 0)
