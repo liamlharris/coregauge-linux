@@ -106,8 +106,9 @@ def main():
 
         print("what it doesn't")
         dummy = subprocess.Popen(["sleep", "60"])
+        # no real power action here: if the 401 ever broke, it would run
         for path, body in (("/processes/kill", {"pid": dummy.pid}), ("/power", {"action": "cancel"}),
-                           ("/power", {"action": "shutdown"}), ("/view-link", {}), ("/view-link", {"renew": True}),
+                           ("/power", {}), ("/view-link", {}), ("/view-link", {"renew": True}),
                            ("/relay/device-token", {}), ("/snapshot", {}), ("/nope", {})):
             check(f"POST {path} {body if path != '/processes/kill' else ''}",
                   req("POST", path, body, X_CoreGauge_View_Key=key)[0] == 401)

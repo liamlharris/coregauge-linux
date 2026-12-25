@@ -436,7 +436,7 @@ device without the app can watch this PC on the same network: readings, 1 h /
   401, so it can't end a program, restart, shut down or make another link.
 - It is not among the headers the relay tunnel passes on, so it works on the
   local network only.
-- The key lives in `view_key.json` next to `agent.py` (per machine, never commit
+- The key lives in `view_key.json` next to `config.json` (per machine, never commit
   it). There is none until someone asks for a link.
 - With `webViewer` off, `GET /` answers 401 like any unknown path, and a key made
   before opens nothing.
