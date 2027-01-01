@@ -21,6 +21,8 @@ class FakeRelay:
         self.known = True; self.reject_all = False; self.proof = None  # R-5c modes
         self.early = b""  # bytes sent in the same segment as the 101 response
         self.dt_calls = []
+        self.next_dt_id = None  # optional sequence override for POST /agent/device-tokens
+        self.revoked_ids = set()
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
         self.cv = threading.Condition(); self.replies = {}; self.events = []
@@ -47,9 +49,18 @@ class FakeRelay:
                 c.close(); return
             if "/agent/device-tokens" in line:  # R-6b: list / mint / revoke
                 meth, path = line.split()[:2]; self.dt_calls.append((meth, path, h.get("authorization")))
-                st, b = ((200, [{"id": 7, "label": "iPhone", "createdAt": 1766000000, "lastUsedAt": None, "revoked": False}])
-                         if meth == "GET" else (201, {"ok": True, "deviceToken": "d" * 43, "deviceTokenId": 7})
-                         if meth == "POST" else (200, {"ok": True}) if path.endswith("/7") else (404, {"error": "device token not found"}))
+                if meth == "GET":
+                    st, b = (200, [{"id": 7, "label": "iPhone", "createdAt": 1766000000, "lastUsedAt": None, "revoked": False}])
+                elif meth == "POST":
+                    tid = next(self.next_dt_id) if self.next_dt_id is not None else 7
+                    st, b = (201, {"ok": True, "deviceToken": "d" * 43, "deviceTokenId": tid})
+                else:
+                    tid_str = path.rsplit("/", 1)[-1]
+                    if tid_str in ("7", "11", "12"):
+                        self.revoked_ids.add(int(tid_str))
+                        st, b = (200, {"ok": True})
+                    else:
+                        st, b = (404, {"error": "device token not found"})
                 b = json.dumps(b).encode()
                 c.sendall(b"HTTP/1.1 %d X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (st, len(b), b))
                 c.close(); return
@@ -183,8 +194,37 @@ try:
     check("stub mode badge", core.plan_label({"premium": {"mode": "stub", "entitled": True}}) == "Free \u00b7 testing"
           and core.plan_label(None) == "Free")
     check("relay pair AUDITed, device token never logged", "AUDIT RELAY-DEVICE-TOKEN deviceTokenId=7" in log_of(tmp) and "d" * 43 not in log_of(tmp))
+    # --- Finding 2: POST /pair inline mint + scoped POST /relay/device-token -> POST /pair/revoke revokes both on relay ---
+    fr.dt_calls.clear(); fr.revoked_ids.clear(); fr.next_dt_id = iter([11, 12])
+    def _post_json(path, body, tok=None):
+        hdrs = {"Content-Type": "application/json"}
+        if tok: hdrs["X-Pulse-Token"] = tok
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=json.dumps(body).encode(), method="POST", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    st_ps, j_ps = _post_json("/pair/start", {}, tok=TOK)
+    j_pd = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/pair/discover", timeout=5).read())
+    proof_r = A.compute_pairing_proof(j_ps["code"], "127.0.0.1", PORT, j_pd["pairNonce"])
+    st_pr, j_pr = _post_json("/pair", {"proof": proof_r, "nonce": j_pd["pairNonce"], "label": "RelayPaired"})
+    check("POST /pair with relay enabled mints inline deviceToken (id=11) without exposing deviceTokenId",
+          st_ps == 200 and st_pr == 200 and j_pr.get("deviceToken") == "d" * 43 and "deviceTokenId" not in j_pr, j_pr)
+    scoped_tok = j_pr["token"]; cid_r = j_pr["clientId"]
+    st_dt2, j_dt2 = lan_pair(tok=scoped_tok, body=b'{"name": "RelayPairedUpgrade"}')
+    check("scoped POST /relay/device-token mints id=12", st_dt2 == 200 and j_dt2.get("deviceTokenId") == 12, (st_dt2, j_dt2))
+    stored_devs = json.load(open(os.path.join(tmp, "paired_devices.json"), encoding="utf-8"))["devices"]
+    check("paired_devices.json stores both relayDeviceTokenIds [11, 12]",
+          len(stored_devs) == 1 and stored_devs[0].get("relayDeviceTokenIds") == [11, 12], stored_devs)
+    fr.dt_calls.clear()
+    st_rv, j_rv = _post_json("/pair/revoke", {"id": cid_r}, tok=TOK)
+    check("POST /pair/revoke revokes both relay device tokens (11 & 12) and returns relayRevoked=True",
+          st_rv == 200 and j_rv.get("ok") is True and j_rv.get("id") == cid_r
+          and j_rv.get("relayRevoked") is True
+          and [c[:2] for c in fr.dt_calls] == [("DELETE", "/agent/device-tokens/11"), ("DELETE", "/agent/device-tokens/12")]
+          and fr.revoked_ids == {11, 12},
+          (st_rv, j_rv, fr.dt_calls))
+    fr.next_dt_id = None
     lg = log_of(tmp)
-    check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
+    check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg and scoped_tok not in lg)
 finally:
     victim.kill(); testkit.stop_agent(tmp, proc)
 # --- R-5c: in-process RelayClient against relay-side 401s -------------------

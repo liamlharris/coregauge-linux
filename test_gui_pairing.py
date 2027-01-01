@@ -125,18 +125,19 @@ def _run_core_flows(port, master_token, store_path):
           and f"{err_lock.retry_after}s" in err_lock.friendly,
           repr(err_lock) if err_lock is None else f"code={err_lock.code} retry={err_lock.retry_after} friendly={err_lock.friendly!r}")
 
-    # During cooldown even the original PIN is rejected with 429
-    err_cd = _expect_agent_error(lambda: anon_client.pair(pin1, label="During Cooldown"))
-    check("attempt during cooldown -> 429 with retryAfter friendly msg",
-          err_cd is not None and err_cd.code == 429
-          and err_cd.retry_after is not None and 1 <= err_cd.retry_after <= 60
-          and "too many wrong attempts" in err_cd.friendly.lower(),
-          repr(err_cd))
-
+    # During cooldown /pair/discover omits pairNonce and reports pairing=False,
+    # so client-side pair() fails fast with 403 pairing not active
     disc_cd = anon_client.pair_discover()
-    check("discover during cooldown reports pairing=False",
-          disc_cd.get("pairing") is False and disc_cd.get("expiresIn") == 0,
+    check("discover during cooldown reports pairing=False and omits pairNonce",
+          disc_cd.get("pairing") is False and disc_cd.get("expiresIn") == 0
+          and "pairNonce" not in disc_cd,
           disc_cd)
+
+    err_cd = _expect_agent_error(lambda: anon_client.pair(pin1, label="During Cooldown"))
+    check("attempt during cooldown -> 403 not active after discover",
+          err_cd is not None and err_cd.code == 403
+          and "not active" in err_cd.friendly.lower(),
+          repr(err_cd))
 
     # 5. Host starts a new PIN (resets cooldown) -> client pairs -> /snapshot works
     started2 = host_client.pair_start()
@@ -291,7 +292,8 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
         ui._set_conn = lambda st: None
         ui._set_stale = lambda st: None
         ui._refresh_visibility = lambda: None
-        ui._qr_worker = lambda slot, uri: None
+        qr_uris = []
+        ui._qr_worker = lambda slot, uri: qr_uris.append(uri)
         ui._fw_worker = lambda lbl, p: None
 
         win = Gtk.Window()
@@ -320,32 +322,69 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
               "Expires in" in hp["countdown_lbl"].get_text()
               and hp["timer_src"] is not None,
               hp["countdown_lbl"].get_text())
+        check("window: host QR & pairing link carry active /pair/start PIN (not static hash)",
+              pump(lambda: len(qr_uris) >= 1)
+              and core.parse_pair_uri(hp["pair_uri"])["code"] == pin_auto
+              and core.parse_pair_uri(qr_uris[-1])["code"] == pin_auto,
+              hp.get("pair_uri"))
 
-        # Verify countdown expiry clears PIN without unattended rotation
+        # Verify countdown expiry clears PIN AND strips code= from QR & pairing link
+        qr_before_exp = len(qr_uris)
         hp["deadline"] = time.monotonic() - 1.0
         tick_keep = ui._host_pair_tick(hp)
-        check("window: expiry tick clears PIN and stops timer",
+        check("window: expiry tick clears PIN, stops timer, and removes code= from QR/link",
               tick_keep is False and hp["timer_src"] is None
               and core.normalize_code(hp["pin_lbl"].get_text()) is None
-              and "expired" in hp["countdown_lbl"].get_text().lower(),
-              hp["countdown_lbl"].get_text())
+              and "expired" in hp["countdown_lbl"].get_text().lower()
+              and core.parse_pair_uri(hp["pair_uri"])["code"] == ""
+              and "code=" not in hp["pair_uri"]
+              and pump(lambda: len(qr_uris) > qr_before_exp)
+              and "code=" not in qr_uris[-1],
+              (hp["countdown_lbl"].get_text(), hp.get("pair_uri")))
 
-        # Host "New code" button starts a fresh PIN session
+        # Host "New code" button starts a fresh PIN session and updates QR/link
+        qr_before_new = len(qr_uris)
         hp["new_btn"].clicked()
         check("window: New code button generates live 4-digit PIN",
               pump(lambda: hp["new_btn"].get_sensitive()
                    and core.normalize_code(hp["pin_lbl"].get_text()) is not None),
               hp["pin_lbl"].get_text())
         active_pin = core.normalize_code(hp["pin_lbl"].get_text())
-        check("window: active_pin is valid 4 digits",
-              active_pin is not None and len(active_pin) == 4 and pin_auto is not None,
-              active_pin)
+        check("window: active_pin is valid 4 digits and synced into QR & pairing link",
+              active_pin is not None and len(active_pin) == 4 and pin_auto is not None
+              and core.parse_pair_uri(hp["pair_uri"])["code"] == active_pin
+              and pump(lambda: len(qr_uris) > qr_before_new)
+              and core.parse_pair_uri(qr_uris[-1])["code"] == active_pin,
+              (active_pin, hp.get("pair_uri")))
 
         # 2. Client section layout: disclosure collapsed, host starts empty
         check("window: Other ways to connect expander starts collapsed",
               not cp["expander"].get_expanded())
         check("window: host_entry starts empty (no implicit pair target)",
               cp["host_entry"].get_text() == "")
+
+        # Duplicate-agentId scan warning renders both rows + Duplicate ID badges + banner
+        ui._scan_done(
+            cp["scan_btn"],
+            [
+                {"host": "192.168.1.10", "port": port, "pcName": "RealPC",
+                 "agentId": "dup-aid-1", "pairing": True, "expiresIn": 110,
+                 "legacy": False, "duplicateAgentId": True},
+                {"host": "192.168.1.99", "port": port, "pcName": "RealPC",
+                 "agentId": "dup-aid-1", "pairing": True, "expiresIn": 120,
+                 "legacy": False, "duplicateAgentId": True},
+            ],
+            port=port,
+            state=cp,
+            seq=cp["scan_seq"],
+        )
+        dup_labels = [lbl.get_text() for lbl in _collect_widgets(cp["scan_box"], Gtk.Label)]
+        check("window: duplicate agentId shows warning banner and Duplicate ID badges for both IPs",
+              dup_labels.count("Duplicate ID") == 2
+              and any("same PC ID" in t for t in dup_labels)
+              and any("192.168.1.10" in t for t in dup_labels)
+              and any("192.168.1.99" in t for t in dup_labels),
+              dup_labels)
 
         # Scan LAN populates Ready to pair row
         cp["port_entry"].set_text(str(port))
@@ -361,13 +400,14 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
               and any(b.get_label() == "Pair" for b in scan_buttons),
               scan_labels)
 
-        # Clicking scanned row's Pair button selects the host
+        # Clicking scanned row's Pair button selects the host and records agentId
         pick_btn = next(b for b in scan_buttons if b.get_label() == "Pair")
         pick_btn.clicked()
-        check("window: picking scanned row populates host and port",
+        check("window: picking scanned row populates host, port, and selected_agent_id",
               cp["host_entry"].get_text() == "127.0.0.1"
-              and cp["port_entry"].get_text() == str(port),
-              f"{cp['host_entry'].get_text()}:{cp['port_entry'].get_text()}")
+              and cp["port_entry"].get_text() == str(port)
+              and bool(cp.get("selected_agent_id")),
+              f"{cp['host_entry'].get_text()}:{cp['port_entry'].get_text()} aid={cp.get('selected_agent_id')!r}")
 
         # 3. Wrong-code & cooldown messages in the client UI
         bad_pin = _wrong_pin(active_pin)
