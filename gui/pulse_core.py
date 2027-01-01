@@ -21,9 +21,11 @@ import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -47,6 +49,7 @@ LEGACY_CONFIG_PATH = os.path.join(
 AGENT_INSTALL_DIR = os.environ.get("PULSE_INSTALL_DIR") or os.path.join(
     os.path.expanduser("~"), ".local", "share", "pulse-agent")
 AGENT_CONFIG_PATH = os.path.join(AGENT_INSTALL_DIR, "config.json")
+AGENT_PAIRED_DEVICES_PATH = os.path.join(AGENT_INSTALL_DIR, "paired_devices.json")
 AGENT_SERVICE = "pulse-agent.service"
 AUTOSTART_DIR = os.path.join(os.path.expanduser("~"), ".config", "autostart")
 AUTOSTART_PATH = os.path.join(AUTOSTART_DIR, "coregauge.desktop")
@@ -55,6 +58,9 @@ DEFAULT_CONFIG = {
     "host": "",            # empty = nothing configured yet
     "port": 8770,
     "token": "",
+    "relayUrl": "",
+    "deviceToken": "",
+    "agentId": "",
     "interval": 3.0,       # seconds between GUI polls (the agent samples at 1 Hz)
     "theme": "dark",
     "sort": "cpu",
@@ -65,6 +71,24 @@ DEFAULT_CONFIG = {
 # Interface prefixes that never belong to a scan target (loopback,
 # containers, bridges, VPN taps, CGNAT) — same spirit as the Mac app.
 _SKIP_IFACES = ("lo", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "tailscale")
+
+_PIN_4_ASCII_RE = re.compile(r"^[0-9]{4}$")
+_LOCAL_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_LAN_V4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),       # RFC 1918
+    ipaddress.IPv4Network("172.16.0.0/12"),    # RFC 1918
+    ipaddress.IPv4Network("192.168.0.0/16"),   # RFC 1918
+    ipaddress.IPv4Network("127.0.0.0/8"),      # Loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),   # Link-local
+    ipaddress.IPv4Network("100.64.0.0/10"),    # CGNAT / Tailscale (RFC 6598)
+)
+_LAN_V6_NETS = (
+    ipaddress.IPv6Network("::1/128"),          # Loopback
+    ipaddress.IPv6Network("fe80::/10"),        # Link-local
+    ipaddress.IPv6Network("fc00::/7"),         # ULA (fc00::/7 includes fd00::/8)
+)
+_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"))
 
 
 # ---------------------------------------------------------------- config ----
@@ -83,6 +107,106 @@ def view_url(host, port, key):
 
 def format_pair_code(code):
     return " ".join(str(code))
+
+
+def normalize_code(raw):
+    """Strip all whitespace and ASCII hyphens; return 4 ASCII digits or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(ch for ch in raw if not ch.isspace() and ch != "-")
+    if _PIN_4_ASCII_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
+def _strip_host_brackets(host):
+    if not isinstance(host, str):
+        return ""
+    h = host.strip(" \t")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _is_loopback_host(host):
+    """True only for local loopback host targets accepted by /pair/start and /pair/revoke."""
+    if not isinstance(host, str) or any(ord(c) < 0x20 or ord(c) == 0x7f for c in host):
+        return False
+    h = _strip_host_brackets(host).lower()
+    if not h:
+        return False
+    if h.endswith(".") and h[:-1] == "localhost":
+        return True
+    if h in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip == ipaddress.IPv6Address("::1"):
+            return True
+        if ip.ipv4_mapped == ipaddress.IPv4Address("127.0.0.1"):
+            return True
+    return False
+
+
+def is_lan_host(host):
+    """True iff *host* is a local/LAN target allowed for PIN pairing:
+    RFC 1918, loopback (IPv4/IPv6/localhost), .local mDNS hostname,
+    CGNAT 100.64.0.0/10, IPv4/IPv6 link-local, or IPv6 ULA (fc00::/7).
+    """
+    if not isinstance(host, str) or any(ord(c) < 0x20 or ord(c) == 0x7f for c in host):
+        return False
+    h = _strip_host_brackets(host)
+    if not h or any(c.isspace() or c in "/?#@\\" for c in h):
+        return False
+
+    # Strip optional IPv6 zone id (e.g. fe80::1%eth0 or fe80::1%25eth0)
+    ip_candidate = h
+    if "%" in h:
+        ip_part, zone = h.split("%", 1)
+        if not zone or "%" in zone or ":" in zone:
+            return False
+        ip_candidate = ip_part
+
+    try:
+        ip = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv4Address):
+            return any(ip in net for net in _LAN_V4_NETS)
+        if ip.ipv4_mapped is not None:
+            return any(ip.ipv4_mapped in net for net in _LAN_V4_NETS)
+        return any(ip in net for net in _LAN_V6_NETS)
+
+    if "%" in h or ":" in h:
+        return False
+
+    lower = h.lower()
+    if lower.endswith("."):
+        lower = lower[:-1]
+    if not lower:
+        return False
+    if lower == "localhost":
+        return True
+    if lower.endswith(".local"):
+        prefix = lower[:-len(".local")]
+        if not prefix:
+            return False
+        labels = prefix.split(".")
+        return all(_LOCAL_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
+    return False
+
+
+def _format_url_host(host):
+    """Wrap raw IPv6 literals in brackets for http://host:port URLs."""
+    h = _strip_host_brackets(host)
+    if ":" in h:
+        return f"[{h}]"
+    return h
 
 
 def pair_uri(host, port, token, name=""):
@@ -342,11 +466,22 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class AgentError(Exception):
-    def __init__(self, code, message, friendly=None):
+    def __init__(self, code, message, friendly=None, payload=None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.friendly = friendly or message
+        self.payload = payload if isinstance(payload, dict) else {}
+
+    @property
+    def remaining_attempts(self):
+        v = self.payload.get("remainingAttempts")
+        return v if type(v) is int else None
+
+    @property
+    def retry_after(self):
+        v = self.payload.get("retryAfter")
+        return v if type(v) is int else None
 
 
 class AgentClient:
@@ -361,7 +496,7 @@ class AgentClient:
         self.timeout = timeout
 
     def _request(self, method, path, body=None, auth=False, timeout=None):
-        url = f"http://{self.host}:{self.port}{path}"
+        url = f"http://{_format_url_host(self.host)}:{self.port}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         if data is not None:
@@ -391,10 +526,12 @@ class AgentClient:
         if code >= 400:
             err = payload.get("error") if isinstance(payload, dict) else None
             err = str(err) if err else f"HTTP {code}"
+            friendly = err
             if code == 401 and auth:
-                err = ("Agent rejected the token \u2014 copy it from the "
-                       "agent's config.json")
-            raise AgentError(code, err, err)
+                friendly = ("Agent rejected the token \u2014 copy it from the "
+                            "agent's config.json")
+            raise AgentError(code, err, friendly,
+                             payload=payload if isinstance(payload, dict) else None)
         if not isinstance(payload, dict):
             raise AgentError(code, "non-object response",
                              "Agent returned a non-object response")
@@ -415,6 +552,73 @@ class AgentClient:
     def relay_device_token(self, name="This PC (Linux app)"):
         """POST /relay/device-token: mint a relay deviceToken via the agent."""
         return self._request("POST", "/relay/device-token", {"name": name}, auth=True)
+
+    def pair_discover(self, timeout=None):
+        """GET /pair/discover (unauthenticated, LAN-only)."""
+        if not is_lan_host(self.host):
+            raise AgentError(0, "pairing is LAN-only",
+                             "Pairing discovery is only allowed on the local network")
+        return self._request("GET", "/pair/discover", auth=False, timeout=timeout)
+
+    def pair(self, code, label=None, timeout=None):
+        """POST /pair (unauthenticated, LAN-only): redeem a 4-digit PIN."""
+        if not is_lan_host(self.host):
+            raise AgentError(0, "pairing is LAN-only",
+                             "PIN pairing is only allowed for hosts on your local network")
+        norm = normalize_code(code)
+        if norm is None:
+            raise AgentError(400, "invalid pairing code format",
+                             "Enter a 4-digit pairing code")
+        body = {"code": norm}
+        if label is not None:
+            body["label"] = label
+        try:
+            return self._request("POST", "/pair", body, auth=False, timeout=timeout)
+        except AgentError as exc:
+            friendly = exc.friendly
+            msg_l = exc.message.lower()
+            if exc.code == 401:
+                rem = exc.remaining_attempts
+                if rem == 1:
+                    friendly = "Wrong pairing code \u2014 1 attempt remaining"
+                elif rem is not None and rem > 1:
+                    friendly = f"Wrong pairing code \u2014 {rem} attempts remaining"
+                else:
+                    friendly = "Wrong pairing code"
+            elif exc.code == 429:
+                wait = exc.retry_after
+                if wait is not None and wait > 0:
+                    friendly = f"Too many wrong attempts \u2014 try again in {wait}s"
+                else:
+                    friendly = "Too many wrong attempts \u2014 please wait before trying again"
+            elif exc.code == 403:
+                if "not active" in msg_l:
+                    friendly = "Pairing is not active on this PC \u2014 open Pairing on the host first"
+                elif "lan-only" in msg_l:
+                    friendly = "PIN pairing is only available on the local network"
+            elif exc.code == 400 and "code" in msg_l:
+                friendly = "Enter a 4-digit pairing code"
+            elif exc.code == 404:
+                friendly = ("This agent does not support PIN pairing \u2014 "
+                            "update the agent or use manual setup")
+            raise AgentError(exc.code, exc.message, friendly, payload=exc.payload) from exc
+
+    def pair_start(self, timeout=None):
+        """POST /pair/start (authenticated, loopback-only): start/rotate 120 s PIN."""
+        if not _is_loopback_host(self.host):
+            raise AgentError(0, "loopback only",
+                             "Starting a pairing code is only allowed on this PC")
+        return self._request("POST", "/pair/start", {}, auth=True, timeout=timeout)
+
+    def pair_revoke(self, device_id, timeout=None):
+        """POST /pair/revoke (authenticated, loopback-only): revoke a paired device."""
+        if not _is_loopback_host(self.host):
+            raise AgentError(0, "loopback only",
+                             "Revoking a paired device is only allowed on this PC")
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise AgentError(400, "invalid device id", "Invalid device ID")
+        return self._request("POST", "/pair/revoke", {"id": device_id.strip()},
+                             auth=True, timeout=timeout)
 
     def view_key(self, renew=False):
         """POST /view-link: the key for the view-only browser page. *renew*
@@ -598,6 +802,229 @@ def scan_lan(port=8770, timeout=0.5, workers=64, nets=None):
                     found.append(res)
     found.sort(key=lambda r: tuple(int(part) for part in r["host"].split(".")))
     return found
+
+
+def _host_sort_key(host):
+    try:
+        ip = ipaddress.ip_address(_strip_host_brackets(host))
+        return (0, ip.version, ip.packed, str(host))
+    except ValueError:
+        return (1, 0, b"", str(host).lower())
+
+
+def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None):
+    """Sweep /pair/discover across local LANs (with legacy fallback to /health
+    when /pair/discover returns 401 or 404). Deduplicates by agentId.
+
+    Returns [{host, port, pcName, agentId, pairing, expiresIn, legacy}, ...]
+    sorted with pairing-ready hosts first.
+    """
+    port = int(port)
+    if hosts is None:
+        nets = local_networks() if nets is None else nets
+        target_hosts = [str(h) for net in nets for h in net.hosts()]
+    else:
+        target_hosts = [str(h).strip() for h in hosts if str(h).strip()]
+    target_hosts = [h for h in target_hosts if is_lan_host(h)]
+
+    def probe(host):
+        client = AgentClient(host, port, "", timeout=timeout)
+        try:
+            d = client.pair_discover(timeout=timeout)
+            if d.get("ok") is True:
+                pairing = bool(d.get("pairing", False))
+                raw_exp = d.get("expiresIn", 0)
+                exp = int(raw_exp) if (pairing and isinstance(raw_exp, (int, float))
+                                       and not isinstance(raw_exp, bool) and raw_exp > 0) else 0
+                return {
+                    "host": host,
+                    "port": port,
+                    "pcName": str(d.get("pcName") or "?"),
+                    "agentId": str(d.get("agentId") or ""),
+                    "pairing": pairing,
+                    "expiresIn": exp,
+                    "legacy": False,
+                }
+        except AgentError as exc:
+            if exc.code in (401, 404):
+                try:
+                    h = client.health()
+                    if h.get("ok") is True:
+                        return {
+                            "host": host,
+                            "port": port,
+                            "pcName": str(h.get("pcName") or "?"),
+                            "agentId": str(h.get("agentId") or ""),
+                            "pairing": False,
+                            "expiresIn": 0,
+                            "legacy": True,
+                        }
+                except Exception:
+                    return None
+        except Exception:
+            return None
+        return None
+
+    raw_found = []
+    if target_hosts:
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            for res in ex.map(probe, target_hosts):
+                if res:
+                    raw_found.append(res)
+
+    def _rank(rec):
+        # Lower tuple wins when deduplicating the same agentId across interfaces.
+        return (rec["legacy"], not rec["pairing"], -rec["expiresIn"], _host_sort_key(rec["host"]))
+
+    deduped = {}
+    for rec in raw_found:
+        key = ("id", rec["agentId"]) if rec["agentId"] else ("host", rec["host"], rec["port"])
+        prev = deduped.get(key)
+        if prev is None or _rank(rec) < _rank(prev):
+            deduped[key] = rec
+
+    found = list(deduped.values())
+    found.sort(key=lambda r: (not r["pairing"], r["pcName"].lower(), _host_sort_key(r["host"])))
+    return found
+
+
+def _local_paired_devices_path(path=None):
+    if path is not None:
+        return path
+    if os.path.isfile(AGENT_PAIRED_DEVICES_PATH) or os.path.isdir(AGENT_INSTALL_DIR):
+        return AGENT_PAIRED_DEVICES_PATH
+    return os.path.join(REPO_ROOT, "paired_devices.json")
+
+
+def _read_paired_devices_file(store_path):
+    """Fallback reader when agent.py cannot be imported. Never exposes tokenSha256."""
+    try:
+        with open(store_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return []
+    if (not isinstance(data, dict)
+            or type(data.get("version")) is not int
+            or data.get("version") != 1
+            or not isinstance(data.get("devices"), list)):
+        return []
+    out = []
+    for item in data["devices"]:
+        if not isinstance(item, dict):
+            return []
+        dev_id = item.get("id")
+        tok_hash = item.get("tokenSha256")
+        label = item.get("label")
+        created_at = item.get("createdAt")
+        last_used_at = item.get("lastUsedAt")
+        ip = item.get("ip")
+        if (not isinstance(dev_id, str) or not dev_id
+                or not isinstance(tok_hash, str) or not _HEX64_RE.match(tok_hash)
+                or not isinstance(label, str)
+                or not isinstance(created_at, str)
+                or not isinstance(last_used_at, str)
+                or not isinstance(ip, str)):
+            return []
+        out.append({
+            "id": dev_id,
+            "label": label,
+            "createdAt": created_at,
+            "lastUsedAt": last_used_at,
+            "ip": ip,
+        })
+    return out
+
+
+def _revoke_paired_device_file(device_id, store_path):
+    """Offline fallback revoke directly in paired_devices.json (atomic 0600)."""
+    agent = _import_agent()
+    if agent is not None and hasattr(agent, "PairedDevices"):
+        return bool(agent.PairedDevices(path=store_path).revoke(device_id))
+    try:
+        with open(store_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return False
+    if (not isinstance(data, dict)
+            or type(data.get("version")) is not int
+            or data.get("version") != 1
+            or not isinstance(data.get("devices"), list)):
+        return False
+    devices = data["devices"]
+    kept = [d for d in devices if not (isinstance(d, dict) and d.get("id") == device_id)]
+    if len(kept) == len(devices):
+        return False
+    payload = json.dumps({"version": 1, "devices": kept}, indent=2) + "\n"
+    parent = os.path.dirname(os.path.abspath(store_path)) or "."
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".paired_devices.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, store_path)
+        return True
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+def list_paired_devices(path=None):
+    """Return paired device metadata for the local agent (never includes token hashes)."""
+    store_path = _local_paired_devices_path(path)
+    agent = _import_agent()
+    if agent is not None and hasattr(agent, "PairedDevices"):
+        return agent.PairedDevices(path=store_path).list()
+    return _read_paired_devices_file(store_path)
+
+
+def revoke_paired_device(device_id, *, host="127.0.0.1", port=None, token=None,
+                         path=None, timeout=5.0):
+    """Revoke a paired device on the local agent.
+
+    Uses authenticated loopback POST /pair/revoke so the running agent stops
+    accepting the token immediately without racing paired_devices.json writes.
+    Falls back to updating paired_devices.json directly when the agent is
+    stopped (or when called in file-only mode with *path* and no *port*/*token*).
+    """
+    if not isinstance(device_id, str) or not device_id.strip():
+        return False
+    dev_id = device_id.strip()
+
+    # File-only mode (e.g. offline test targeting an explicit path): never
+    # contact a live agent on the default port.
+    if path is not None and port is None and token is None:
+        return _revoke_paired_device_file(dev_id, path)
+
+    if not _is_loopback_host(host):
+        raise AgentError(0, "loopback only",
+                         "Revoking a paired device is only allowed on this PC")
+
+    st = local_agent_status() if (port is None or token is None) else {}
+    use_port = int(port if port is not None else st.get("port") or DEFAULT_CONFIG["port"])
+    use_token = str(token if token is not None else st.get("token") or "")
+    store_path = _local_paired_devices_path(path)
+
+    if use_port > 0 and use_token:
+        try:
+            AgentClient(host, use_port, use_token, timeout=timeout).pair_revoke(
+                dev_id, timeout=timeout)
+            return True
+        except AgentError as exc:
+            msg_l = exc.message.lower()
+            if exc.code == 404 and "device not found" in msg_l:
+                return False
+            if exc.code == 0 or (exc.code == 404 and msg_l == "not found"):
+                return _revoke_paired_device_file(dev_id, store_path)
+            raise
+
+    return _revoke_paired_device_file(dev_id, store_path)
 
 
 # ------------------------------------------------------------ local agent ----

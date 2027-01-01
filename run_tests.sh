@@ -101,6 +101,10 @@ unit)
   run tray_visibility 60 python3 test_tray_visibility.py
   run agent_async 60 python3 test_agent_async.py
   run pair_uri 30 python3 test_pair_uri.py
+  run pair_client 60 python3 test_pair_client.py
+  run gui_pairing 60 python3 test_gui_pairing.py
+  run pairing_store 60 python3 test_pairing_store.py
+  run pairing_session 60 python3 test_pairing_session.py
   run discovery 60 python3 test_discovery.py
   ;;
 isolated)
@@ -114,6 +118,7 @@ isolated)
   run adversarial3 300 python3 test_adversarial3.py
   run power_schedule 120 python3 test_power_schedule.py
   run view_page 120 python3 test_view_page.py
+  run pairing 120 python3 test_pairing.py
   ;;
 supervisor)
   run supervisor_stop 120 python3 test_supervisor.py

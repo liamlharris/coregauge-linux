@@ -16,12 +16,33 @@ its kill/power guards, and nothing else. Everything above the pipe
 
 ## LAN: X-Pulse-Token
 
-Every agent endpoint except `GET /health` and the browser page requires the header
-`X-Pulse-Token: <token>`, compared in constant time; wrong or missing → 401
-plus an `AUDIT 401` line in `agent.log` with the client IP. The token is
-generated on first run (uuid4 hex), stored in `config.json` (chmod 600) and
-never logged. Kill/power gating (`enableKill`, `enablePower`, the system
-denylist, power delay) is enforced by the agent on every call — LAN or relay.
+Every agent endpoint except `GET /health`, the browser page (`GET /`), and the
+LAN-only pairing probe/redemption routes (`GET /pair/discover`, `POST /pair`)
+requires the header `X-Pulse-Token: <token>`, compared in constant time; wrong
+or missing → 401 plus an `AUDIT 401` line in `agent.log` with the client IP.
+Two kinds of token are accepted wherever `X-Pulse-Token` is required:
+
+- **Master token** — generated on first run (uuid4 hex), stored in `config.json`
+  (chmod 600) and never logged.
+- **Per-device scoped tokens** — 64-hex random tokens minted via
+  [LAN PIN pairing](#lan-pin-pairing); only their SHA-256 hashes live in
+  `paired_devices.json` (chmod 600, git-ignored), so individual devices can be
+  revoked without rotating the master token.
+
+Kill/power gating (`enableKill`, `enablePower`, the system denylist, power
+delay) is enforced by the agent on every call — LAN or relay.
+
+## LAN PIN pairing
+
+A client on the same LAN can pair without copying the master token: start a
+120 s one-shot 4-digit PIN locally (`python3 agent.py --pair` or loopback-only
+`POST /pair/start` with `X-Pulse-Token`), then have the client redeem it via
+`POST /pair` for its own scoped `X-Pulse-Token` (and, when relay is registered,
+an inline relay `deviceToken`). Pairing is strictly LAN-only (relay-tunneled
+`/pair*` requests get 403), rate-limited (5 wrong guesses clear the PIN and
+trigger a 60 s cooldown), and the PIN is never exposed in `/pair/discover`,
+mDNS, or logs. Full wire contract, check order, error shapes, and
+`paired_devices.json` schema: [PROTOCOL.md — PIN pairing](PROTOCOL.md#pin-pairing).
 
 ## LAN: the browser page's view-only key
 

@@ -25,6 +25,7 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pulse_core as core  # noqa: E402
@@ -102,6 +103,14 @@ def build_css(theme, scheme):
         background-color: {p['track']}; color: {p['primaryText']};
     }}
     .pill {{ border-radius: 999px; padding: 3px 8px; font-size: 10px; font-weight: 700; }}
+    .ready-pill {{
+        background-color: {_rgba(p['success'], 0.14)};
+        color: {p['success']};
+        border-radius: 999px; padding: 3px 8px;
+        font-size: 10px; font-weight: 700;
+    }}
+    expander title {{ color: {p['secondaryText']}; font-size: 12px; font-weight: 600; }}
+    expander arrow {{ color: {p['secondaryText']}; }}
     .conn-pill {{ border-radius: 999px; padding: 3px 9px; }}
     .conn-dot {{ min-width: 7px; min-height: 7px; border-radius: 999px; }}
     .conn-text {{ font-size: 10px; font-weight: 600; }}
@@ -370,6 +379,8 @@ class CoreGaugeUI:
         self.query = ""
         self._pend = None
         self._pend_src = None
+        self._host_pair = None
+        self._client_pair = None
         self._toast_src = None
         self._dlg = None
         self._conn_pills = []
@@ -1366,6 +1377,8 @@ class CoreGaugeUI:
         resp = dlg.run()
         if resp == Gtk.ResponseType.OK:
             self._save_settings()
+        self._stop_client_pairing()
+        self._stop_host_pairing()
         dlg.destroy()
         self._dlg = None
         self._update_status_lbl = None
@@ -1426,6 +1439,90 @@ class CoreGaugeUI:
         grid.attach(widget, 1, row, 1, 1)
 
     def _build_conn_section(self, card):
+        self._stop_client_pairing()
+
+        cur_host = str(self.cfg.get("host", "")).strip()
+        cur_port = int(self.cfg.get("port", 8770) or 8770)
+        cur_text = (f"Currently monitoring {cur_host}:{cur_port}"
+                    if cur_host else "Not connected to a PC yet.")
+        current_lbl = self._label(cur_text, "caption")
+        current_lbl.set_line_wrap(True)
+        card.pack_start(current_lbl, False, False, 0)
+
+        # --- Primary path 1: Scan LAN (/pair/discover + legacy fallback) ---
+        scan_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        scan_btn = Gtk.Button(label="Scan LAN")
+        scan_btn.get_style_context().add_class("btn")
+        scan_btn.get_style_context().add_class("btn-accent")
+        scan_hint = self._label(
+            "Find CoreGauge PCs on your local network.", "caption")
+        scan_hint.set_valign(Gtk.Align.CENTER)
+        scan_hint.set_line_wrap(True)
+        scan_row.pack_start(scan_btn, False, False, 0)
+        scan_row.pack_start(scan_hint, True, True, 0)
+        card.pack_start(scan_row, False, False, 0)
+
+        self._scan_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.pack_start(self._scan_box, False, False, 0)
+
+        # --- Primary path 2: Add PC by IP + 4-digit code ---
+        card.pack_start(
+            self._label("Add PC by IP + 4-digit code", "card-title"),
+            False, False, 0)
+
+        pair_grid = Gtk.Grid()
+        pair_grid.set_column_spacing(10)
+        pair_grid.set_row_spacing(8)
+        pair_grid.set_column_homogeneous(False)
+        pair_grid.set_row_homogeneous(False)
+
+        # Leave pair_host empty until the user explicitly picks a scanned row
+        # or types a host IP/name (never auto-pair or broadcast a code).
+        pair_host = Gtk.Entry()
+        pair_host.set_placeholder_text("Pick a PC above or enter IP (e.g. 192.168.1.100)")
+        pair_port = Gtk.Entry()
+        pair_port.set_placeholder_text("8770")
+        pair_port.set_text(str(cur_port))
+        pair_port.set_max_length(5)
+
+        pair_code = Gtk.Entry()
+        pair_code.set_placeholder_text("4-digit code (e.g. 0482)")
+        pair_code.set_max_length(16)
+        pair_btn = Gtk.Button(label="Pair")
+        pair_btn.get_style_context().add_class("btn")
+        pair_btn.get_style_context().add_class("btn-accent")
+        code_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        code_row.pack_start(pair_code, True, True, 0)
+        code_row.pack_start(pair_btn, False, False, 0)
+
+        self._field_row(card, pair_grid, 0, "Host", pair_host)
+        self._field_row(card, pair_grid, 1, "Port", pair_port)
+        self._field_row(card, pair_grid, 2, "Code", code_row)
+        card.pack_start(pair_grid, False, False, 0)
+
+        pair_status_lbl = self._label("", "caption")
+        pair_status_lbl.set_line_wrap(True)
+        card.pack_start(pair_status_lbl, False, False, 0)
+
+        # --- Secondary path: QR/pair-link & manual token inside disclosure ---
+        expander = Gtk.Expander(label="Other ways to connect")
+        expander.set_expanded(False)
+        exp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        exp_box.set_margin_top(8)
+
+        exp_box.pack_start(self._label("QR / pairing link", "caption"), False, False, 0)
+        pair_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pair_entry = Gtk.Entry()
+        pair_entry.set_placeholder_text("Paste coregauge://pair?v=1&... link")
+        pair_apply = Gtk.Button(label="Apply")
+        pair_apply.get_style_context().add_class("btn")
+        pair_match = self._label("", "detail")
+        pair_match.set_line_wrap(True)
+
+        exp_box.pack_start(pair_box, False, False, 0)
+        exp_box.pack_start(pair_match, False, False, 0)
+
+        exp_box.pack_start(self._label("Manual connection", "caption"), False, False, 0)
         grid = Gtk.Grid()
         grid.set_column_spacing(10)
         grid.set_row_spacing(8)
@@ -1434,10 +1531,10 @@ class CoreGaugeUI:
 
         host = Gtk.Entry()
         host.set_placeholder_text("e.g. 192.168.1.100")
-        host.set_text(str(self.cfg.get("host", "")))
+        host.set_text(cur_host)
         port = Gtk.Entry()
         port.set_placeholder_text("8770")
-        port.set_text(str(self.cfg.get("port", 8770)))
+        port.set_text(str(cur_port))
         port.set_max_length(5)
         tok = Gtk.Entry()
         tok.set_placeholder_text("From the agent's config.json")
@@ -1456,28 +1553,10 @@ class CoreGaugeUI:
         tokrow.pack_start(tok, True, True, 0)
         tokrow.pack_start(show_btn, False, False, 0)
 
-        self._field_row(card, grid, 0, "Host", host)
-        self._field_row(card, grid, 1, "Port", port)
-        self._field_row(card, grid, 2, "Token", tokrow)
-        card.pack_start(grid, False, False, 0)
-
-        btnrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        test_btn = Gtk.Button(label="Test connection")
-        test_btn.get_style_context().add_class("btn")
-        test_btn.connect("clicked", lambda b: self._test_connection(host, port, tok))
-        scan_btn = Gtk.Button(label="Scan LAN")
-        scan_btn.get_style_context().add_class("btn")
-        scan_btn.connect("clicked", lambda b: self._scan_lan(scan_btn, port))
-        btnrow.pack_start(test_btn, False, False, 0)
-        btnrow.pack_start(scan_btn, False, False, 0)
-        card.pack_start(btnrow, False, False, 0)
-
-        pair_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        pair_entry = Gtk.Entry()
-        pair_entry.set_placeholder_text("Paste coregauge://pair?v=1&... link")
-        pair_apply = Gtk.Button(label="Apply")
-        pair_apply.get_style_context().add_class("btn")
-        pair_match = self._label("", "detail")
+        self._field_row(exp_box, grid, 0, "Host", host)
+        self._field_row(exp_box, grid, 1, "Port", port)
+        self._field_row(exp_box, grid, 2, "Token", tokrow)
+        exp_box.pack_start(grid, False, False, 0)
 
         def _apply_pair(_b):
             try:
@@ -1494,17 +1573,50 @@ class CoreGaugeUI:
         pair_apply.connect("clicked", _apply_pair)
         pair_box.pack_start(pair_entry, True, True, 0)
         pair_box.pack_start(pair_apply, False, False, 0)
-        card.pack_start(pair_box, False, False, 0)
-        card.pack_start(pair_match, False, False, 0)
+
+        btnrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        test_btn = Gtk.Button(label="Test connection")
+        test_btn.get_style_context().add_class("btn")
+        test_btn.connect("clicked", lambda b: self._test_connection(host, port, tok))
+        btnrow.pack_start(test_btn, False, False, 0)
+        exp_box.pack_start(btnrow, False, False, 0)
 
         self._test_result = self._label("", "caption")
         self._test_result.set_line_wrap(True)
-        card.pack_start(self._test_result, False, False, 0)
+        exp_box.pack_start(self._test_result, False, False, 0)
 
-        self._scan_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        card.pack_start(self._scan_box, False, False, 0)
+        expander.add(exp_box)
+        card.pack_start(expander, False, False, 0)
 
-        self._set.update(host=host, port=port, token=tok)
+        client_state = {
+            "alive": True,
+            "req_seq": 0,
+            "scan_seq": 0,
+            "scan_btn": scan_btn,
+            "scan_box": self._scan_box,
+            "scan_results": [],
+            "selected_host": "",
+            "selected_pc": "",
+            "current_lbl": current_lbl,
+            "host_entry": pair_host,
+            "port_entry": pair_port,
+            "code_entry": pair_code,
+            "pair_btn": pair_btn,
+            "status_lbl": pair_status_lbl,
+            "expander": expander,
+            "pair_link_entry": pair_entry,
+            "manual_host_entry": host,
+            "manual_port_entry": port,
+            "manual_token_entry": tok,
+        }
+        self._client_pair = client_state
+        card.connect("destroy", lambda _w, st=client_state: self._stop_client_pairing(st))
+
+        scan_btn.connect("clicked", lambda b, st=client_state: self._scan_lan(b, pair_port, st))
+        pair_btn.connect("clicked", lambda b, st=client_state: self._client_pair_submit(st))
+        pair_code.connect("activate", lambda w, st=client_state: self._client_pair_submit(st))
+
+        self._set.update(host=host, port=port, token=tok, other_expander=expander)
 
     @staticmethod
     def _qr_png(data):
@@ -1549,6 +1661,7 @@ class CoreGaugeUI:
             return None
 
     def _build_agent_section(self, card):
+        self._stop_host_pairing()
         ag = core.local_agent_status()
         self._agent_status_lbl = self._label("", "caption")
         self._agent_status_lbl.set_line_wrap(True)
@@ -1594,10 +1707,27 @@ class CoreGaugeUI:
             tok_row.pack_start(copy_tok, False, False, 0)
             card.pack_start(tok_row, False, False, 0)
 
+            pair_state = {
+                "alive": True,
+                "timer_src": None,
+                "deadline": 0.0,
+                "last_shown_sec": None,
+                "req_seq": 0,
+                "port": int(ag.get("port") or core.DEFAULT_CONFIG["port"]),
+                "token": full_tok,
+                "store_path": None,
+                "pin_lbl": None,
+                "countdown_lbl": None,
+                "new_btn": None,
+                "devices_box": None,
+                "devices_status_lbl": None,
+            }
+            self._host_pair = pair_state
+            card.connect("destroy", lambda _w, st=pair_state: self._stop_host_pairing(st))
+
             if full_tok:
                 p_uri = core.pair_uri(host_for_url, ag.get("port"), full_tok,
                                       socket.gethostname())
-                p_code = core.pair_code(host_for_url, ag.get("port"), full_tok)
                 pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
                 qr_slot = Gtk.Box()
                 qr_slot.set_size_request(128, 128)
@@ -1606,9 +1736,17 @@ class CoreGaugeUI:
                                  daemon=True).start()
                 pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 pv.set_valign(Gtk.Align.CENTER)
-                pv.pack_start(self._label("MATCH CODE", "caption"), False, False, 0)
-                code_lbl = self._label(core.format_pair_code(p_code), "value")
-                pv.pack_start(code_lbl, False, False, 0)
+                pv.pack_start(self._label("PAIRING CODE", "caption"), False, False, 0)
+                pin_lbl = self._label("\u2014 \u2014 \u2014 \u2014", "value")
+                pv.pack_start(pin_lbl, False, False, 0)
+                countdown_lbl = self._label("", "caption")
+                countdown_lbl.set_line_wrap(True)
+                pv.pack_start(countdown_lbl, False, False, 0)
+                new_btn = Gtk.Button(label="New code")
+                new_btn.get_style_context().add_class("btn")
+                new_btn.get_style_context().add_class("btn-accent")
+                new_btn.connect("clicked", lambda b, st=pair_state: self._host_pair_start(st))
+                pv.pack_start(new_btn, False, False, 0)
                 copy_pair = Gtk.Button(label="Copy pairing link")
                 copy_pair.get_style_context().add_class("btn")
                 copy_pair.connect("clicked", lambda b, u=p_uri:
@@ -1616,6 +1754,38 @@ class CoreGaugeUI:
                 pv.pack_start(copy_pair, False, False, 0)
                 pair_row.pack_start(pv, True, True, 0)
                 card.pack_start(pair_row, False, False, 0)
+
+                pair_state["pin_lbl"] = pin_lbl
+                pair_state["countdown_lbl"] = countdown_lbl
+                pair_state["new_btn"] = new_btn
+                if ag.get("running"):
+                    self._host_pair_start(pair_state)
+                else:
+                    _set_colored_text(
+                        countdown_lbl,
+                        "Start the agent, then press New code.",
+                        self.theme.color(self.scheme, "secondaryText"),
+                    )
+
+            dev_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dev_hdr.pack_start(self._label("Paired devices", "card-title"), True, True, 0)
+            refresh_btn = Gtk.Button(label="Refresh")
+            refresh_btn.get_style_context().add_class("btn")
+            refresh_btn.connect(
+                "clicked",
+                lambda b, st=pair_state: self._refresh_paired_devices(st, clear_status=True),
+            )
+            dev_hdr.pack_start(refresh_btn, False, False, 0)
+            card.pack_start(dev_hdr, False, False, 0)
+
+            devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.pack_start(devices_box, False, False, 0)
+            devices_status_lbl = self._label("", "caption")
+            devices_status_lbl.set_line_wrap(True)
+            card.pack_start(devices_status_lbl, False, False, 0)
+            pair_state["devices_box"] = devices_box
+            pair_state["devices_status_lbl"] = devices_status_lbl
+            self._refresh_paired_devices(pair_state)
 
             flags = (f"Kill: {'on' if ag.get('enableKill') else 'off'} · "
                      f"Power: {'on' if ag.get('enablePower') else 'off'} · "
@@ -1639,10 +1809,9 @@ class CoreGaugeUI:
             mono_btn.connect("clicked", lambda b: self._monitor_this_pc(ag))
             svc_row.pack_start(mono_btn, False, False, 0)
             card.pack_start(svc_row, False, False, 0)
-            phone = ("On your phone: CoreGauge app \u2192 settings \u2192 Host "
-                     f"{host_for_url} \u00b7 Port {ag.get('port')} \u00b7 "
-                     "paste the token (Copy above). Test first in the "
-                     f"phone's browser: {url}/health")
+            phone = ("On your phone or another PC: Scan LAN or enter "
+                     f"{host_for_url}:{ag.get('port')} with the 4-digit code "
+                     "above, or scan the QR code.")
             phone_lbl = self._label(phone, "caption")
             phone_lbl.set_line_wrap(True)
             card.pack_start(phone_lbl, False, False, 0)
@@ -1669,6 +1838,235 @@ class CoreGaugeUI:
                 f"Agent {state} on port {ag.get('port')}", dot_col)
         else:
             self._agent_status_lbl.set_text("Agent not installed on this PC.")
+
+    def _host_pair_cancel_timer(self, state):
+        src = state.get("timer_src")
+        if src is not None:
+            state["timer_src"] = None
+            try:
+                GLib.source_remove(src)
+            except Exception:
+                pass
+
+    def _stop_host_pairing(self, state=None):
+        st = state if state is not None else getattr(self, "_host_pair", None)
+        if st is None:
+            return
+        st["alive"] = False
+        self._host_pair_cancel_timer(st)
+        if getattr(self, "_host_pair", None) is st:
+            self._host_pair = None
+
+    def _host_pair_client(self, state):
+        return core.AgentClient("127.0.0.1", state["port"], state["token"])
+
+    def _host_pair_start(self, state):
+        if not state.get("alive") or state.get("pin_lbl") is None:
+            return
+        self._host_pair_cancel_timer(state)
+        state["req_seq"] = state.get("req_seq", 0) + 1
+        seq = state["req_seq"]
+        state["deadline"] = 0.0
+        state["last_shown_sec"] = None
+        if state.get("new_btn") is not None:
+            state["new_btn"].set_sensitive(False)
+        _set_colored_text(
+            state["countdown_lbl"],
+            "Starting pairing\u2026",
+            self.theme.color(self.scheme, "secondaryText"),
+        )
+        threading.Thread(
+            target=self._host_pair_start_worker,
+            args=(state, seq),
+            daemon=True,
+            name="coregauge-pair-start",
+        ).start()
+
+    def _host_pair_start_worker(self, state, seq):
+        try:
+            res = self._host_pair_client(state).pair_start()
+        except core.AgentError as exc:
+            msg = ("Update the agent to use 4-digit PIN pairing."
+                   if exc.code == 404 else exc.friendly)
+            GLib.idle_add(self._host_pair_started, state, seq, None, 0.0, msg)
+            return
+        except Exception as exc:
+            GLib.idle_add(self._host_pair_started, state, seq, None, 0.0, str(exc))
+            return
+        code = core.normalize_code(res.get("code"))
+        raw_exp = res.get("expiresIn", 120)
+        exp = (float(raw_exp)
+               if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and raw_exp > 0
+               else 120.0)
+        if code is None:
+            GLib.idle_add(
+                self._host_pair_started,
+                state,
+                seq,
+                None,
+                0.0,
+                "Agent returned an invalid pairing code.",
+            )
+            return
+        GLib.idle_add(self._host_pair_started, state, seq, code, exp, None)
+
+    def _host_pair_started(self, state, seq, code, expires_in, error):
+        pin_lbl = state.get("pin_lbl")
+        if (not state.get("alive")
+                or seq != state.get("req_seq")
+                or pin_lbl is None
+                or pin_lbl.get_parent() is None):
+            return False
+        if state.get("new_btn") is not None:
+            state["new_btn"].set_sensitive(True)
+        self._host_pair_cancel_timer(state)
+        if error is not None or not code:
+            state["deadline"] = 0.0
+            state["last_shown_sec"] = None
+            pin_lbl.set_text("\u2014 \u2014 \u2014 \u2014")
+            _set_colored_text(
+                state["countdown_lbl"],
+                error or "Could not start pairing.",
+                self.theme.color(self.scheme, "danger"),
+            )
+            return False
+        pin_lbl.set_text(core.format_pair_code(code))
+        state["deadline"] = time.monotonic() + float(expires_in)
+        state["last_shown_sec"] = None
+        self._host_pair_tick(state)
+        if state.get("alive") and state["deadline"] > time.monotonic():
+            state["timer_src"] = GLib.timeout_add(250, self._host_pair_tick, state)
+        self._refresh_paired_devices(state)
+        return False
+
+    def _host_pair_tick(self, state):
+        pin_lbl = state.get("pin_lbl")
+        if not state.get("alive") or pin_lbl is None or pin_lbl.get_parent() is None:
+            state["timer_src"] = None
+            return False
+        rem_float = state.get("deadline", 0.0) - time.monotonic()
+        if rem_float <= 0:
+            state["deadline"] = 0.0
+            state["last_shown_sec"] = 0
+            pin_lbl.set_text("\u2014 \u2014 \u2014 \u2014")
+            _set_colored_text(
+                state["countdown_lbl"],
+                "Code expired \u2014 press New code",
+                self.theme.color(self.scheme, "warning"),
+            )
+            state["timer_src"] = None
+            return False
+        rem = max(1, math.ceil(rem_float))
+        if rem != state.get("last_shown_sec"):
+            state["last_shown_sec"] = rem
+            col_tok = "warning" if rem <= 15 else "secondaryText"
+            _set_colored_text(
+                state["countdown_lbl"],
+                f"Expires in {rem}s",
+                self.theme.color(self.scheme, col_tok),
+            )
+        return True
+
+    def _refresh_paired_devices(self, state, clear_status=False):
+        box = state.get("devices_box")
+        if not state.get("alive") or box is None or box.get_parent() is None:
+            return
+        if clear_status and state.get("devices_status_lbl") is not None:
+            state["devices_status_lbl"].set_text("")
+        for child in box.get_children():
+            box.remove(child)
+        devices = core.list_paired_devices(path=state.get("store_path"))
+        if not devices:
+            box.pack_start(self._label("No paired devices yet.", "caption"),
+                           False, False, 0)
+        else:
+            for dev in devices:
+                box.pack_start(self._make_paired_device_row(state, dev),
+                               False, False, 0)
+        box.show_all()
+
+    def _make_paired_device_row(self, state, dev):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.get_style_context().add_class("proc")
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        dev_id = str(dev.get("id") or "")
+        dev_label = str(dev.get("label") or "Paired Device")
+        name_lbl = self._label(dev_label, "proc-name")
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        info.pack_start(name_lbl, False, False, 0)
+
+        parts = []
+        ip = str(dev.get("ip") or "").strip()
+        if ip:
+            parts.append(ip)
+        parts.append(f"Paired {_fmt_pair_timestamp(dev.get('createdAt'))}")
+        parts.append(f"Last used {_fmt_pair_timestamp(dev.get('lastUsedAt'))}")
+        meta_lbl = self._label(" \u00b7 ".join(parts), "caption")
+        meta_lbl.set_line_wrap(True)
+        info.pack_start(meta_lbl, False, False, 0)
+        row.pack_start(info, True, True, 0)
+
+        rev_btn = Gtk.Button(label="Revoke")
+        rev_btn.get_style_context().add_class("btn")
+        rev_btn.set_valign(Gtk.Align.CENTER)
+        rev_btn.connect(
+            "clicked",
+            lambda b, did=dev_id, dlab=dev_label: self._host_pair_revoke(state, did, dlab, b),
+        )
+        row.pack_start(rev_btn, False, False, 0)
+        return row
+
+    def _host_pair_revoke(self, state, device_id, device_label, button):
+        if not state.get("alive") or not device_id:
+            return
+        button.set_sensitive(False)
+        button.set_label("Revoking\u2026")
+        threading.Thread(
+            target=self._host_pair_revoke_worker,
+            args=(state, device_id, device_label, button),
+            daemon=True,
+            name="coregauge-pair-revoke",
+        ).start()
+
+    def _host_pair_revoke_worker(self, state, device_id, device_label, button):
+        try:
+            revoked = core.revoke_paired_device(
+                device_id,
+                host="127.0.0.1",
+                port=state["port"],
+                token=state["token"],
+                path=state.get("store_path"),
+            )
+        except core.AgentError as exc:
+            GLib.idle_add(self._host_pair_revoked, state, device_label, button, False, exc.friendly)
+            return
+        except Exception as exc:
+            GLib.idle_add(self._host_pair_revoked, state, device_label, button, False, str(exc))
+            return
+        GLib.idle_add(self._host_pair_revoked, state, device_label, button, bool(revoked), None)
+
+    def _host_pair_revoked(self, state, device_label, button, revoked, error):
+        box = state.get("devices_box")
+        if not state.get("alive") or box is None or box.get_parent() is None:
+            return False
+        status_lbl = state.get("devices_status_lbl")
+        if error is not None:
+            button.set_sensitive(True)
+            button.set_label("Revoke")
+            msg = f"Could not revoke {device_label}: {error}"
+            if status_lbl is not None:
+                _set_colored_text(status_lbl, msg, self.theme.color(self.scheme, "danger"))
+            if hasattr(self, "_toast"):
+                self._toast(msg, True)
+            return False
+        self._refresh_paired_devices(state)
+        msg = (f"Revoked {device_label}."
+               if revoked else f"{device_label} was already revoked.")
+        if status_lbl is not None:
+            _set_colored_text(status_lbl, msg, self.theme.color(self.scheme, "success"))
+        if hasattr(self, "_toast"):
+            self._toast(msg)
+        return False
 
     def _build_view_section(self, card):
         """Link and QR code of this PC's view-only page. The agent makes the
@@ -1818,6 +2216,10 @@ class CoreGaugeUI:
                 self._set_conn(self.state)
             for w in self._stale_widgets():
                 w.queue_draw()
+            hp = getattr(self, "_host_pair", None)
+            if hp is not None and hp.get("alive") and hp.get("deadline", 0.0) > time.monotonic():
+                hp["last_shown_sec"] = None
+                self._host_pair_tick(hp)
 
     def _stale_widgets(self):
         out = [self.ring_cpu, self.ring_gpu, self.spark_cpu, self.spark_gpu,
@@ -1851,6 +2253,9 @@ class CoreGaugeUI:
         port.set_text(str(ag.get("port", 8770)))
         if ag.get("token"):
             tok.set_text(str(ag.get("token")))
+        exp = self._set.get("other_expander")
+        if exp is not None:
+            exp.set_expanded(True)
         self._set_test_result("Filled in from the local agent — press Save "
                               "(Done) to apply.", False)
 
@@ -2035,53 +2440,328 @@ class CoreGaugeUI:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _scan_lan(self, scan_btn, port_e):
+    def _stop_client_pairing(self, state=None):
+        st = state if state is not None else getattr(self, "_client_pair", None)
+        if st is None:
+            return
+        st["alive"] = False
+        if getattr(self, "_client_pair", None) is st:
+            self._client_pair = None
+
+    def _client_pair_label(self):
+        try:
+            name = (socket.gethostname() or "").strip()
+        except OSError:
+            name = ""
+        return f"{name} (Linux)" if name else "CoreGauge Linux"
+
+    def _client_pair_client(self, host, port):
+        return core.AgentClient(host, port)
+
+    def _set_client_pair_status(self, state, text, color_token="secondaryText"):
+        lbl = state.get("status_lbl") if state else None
+        if lbl is None:
+            return
+        if not text:
+            lbl.set_text("")
+            return
+        _set_colored_text(lbl, text, self.theme.color(self.scheme, color_token))
+
+    def _select_scanned_host(self, record, state=None):
+        """Explicitly pick a discovered PC to populate the PIN pairing form."""
+        st = state if state is not None else getattr(self, "_client_pair", None)
+        if st is None or not st.get("alive"):
+            return
+        host = str(record.get("host") or "").strip()
+        port = int(record.get("port") or 8770)
+        pc_name = str(record.get("pcName") or host or "?")
+        st["selected_host"] = host
+        st["selected_pc"] = pc_name
+        host_e = st.get("host_entry")
+        port_e = st.get("port_entry")
+        code_e = st.get("code_entry")
+        if host_e is not None:
+            host_e.set_text(host)
+        if port_e is not None:
+            port_e.set_text(str(port))
+        if record.get("pairing"):
+            self._set_client_pair_status(
+                st,
+                f"Selected {pc_name} ({host}:{port}) \u2014 enter its 4-digit code and press Pair.",
+                "secondaryText",
+            )
+            if code_e is not None:
+                code_e.grab_focus()
+        elif record.get("legacy"):
+            self._set_client_pair_status(
+                st,
+                f"Selected {pc_name} ({host}:{port}) \u2014 this older agent doesn't support PIN pairing. Expand Other ways to connect.",
+                "warning",
+            )
+        else:
+            self._set_client_pair_status(
+                st,
+                f"Selected {pc_name} ({host}:{port}) \u2014 open Pairing on that PC first, then enter its 4-digit code.",
+                "warning",
+            )
+            if code_e is not None:
+                code_e.grab_focus()
+
+    def _client_pair_submit(self, state=None):
+        """Redeem a 4-digit PIN against one explicitly chosen or typed LAN host."""
+        st = state if state is not None else getattr(self, "_client_pair", None)
+        if st is None or not st.get("alive"):
+            return
+        host_e = st.get("host_entry")
+        port_e = st.get("port_entry")
+        code_e = st.get("code_entry")
+        host = host_e.get_text().strip() if host_e is not None else ""
+        if not host:
+            self._set_client_pair_status(
+                st, "Pick a PC from Scan LAN or enter a host IP first.", "danger")
+            return
+        raw_port = port_e.get_text().strip() if port_e is not None else ""
+        try:
+            port = int(raw_port or 8770)
+            if not (1 <= port <= 65535):
+                raise ValueError()
+        except ValueError:
+            self._set_client_pair_status(
+                st, "Port must be a number between 1 and 65535.", "danger")
+            return
+        if not core.is_lan_host(host):
+            self._set_client_pair_status(
+                st, "PIN pairing is only allowed for hosts on your local network.", "danger")
+            return
+        raw_code = code_e.get_text() if code_e is not None else ""
+        norm_code = core.normalize_code(raw_code)
+        if norm_code is None:
+            self._set_client_pair_status(st, "Enter a 4-digit pairing code.", "danger")
+            return
+
+        st["req_seq"] = st.get("req_seq", 0) + 1
+        seq = st["req_seq"]
+        pair_btn = st.get("pair_btn")
+        if pair_btn is not None:
+            pair_btn.set_sensitive(False)
+            pair_btn.set_label("Pairing\u2026")
+        self._set_client_pair_status(st, f"Pairing with {host}:{port}\u2026", "secondaryText")
+        label = self._client_pair_label()
+        threading.Thread(
+            target=self._client_pair_worker,
+            args=(st, seq, host, port, norm_code, label),
+            daemon=True,
+            name="coregauge-client-pair",
+        ).start()
+
+    def _client_pair_worker(self, state, seq, host, port, norm_code, label):
+        try:
+            res = self._client_pair_client(host, port).pair(norm_code, label=label)
+        except core.AgentError as exc:
+            GLib.idle_add(self._client_pair_done, state, seq, host, port, None, exc)
+            return
+        except Exception as exc:
+            GLib.idle_add(
+                self._client_pair_done,
+                state,
+                seq,
+                host,
+                port,
+                None,
+                core.AgentError(0, str(exc), str(exc)),
+            )
+            return
+        GLib.idle_add(self._client_pair_done, state, seq, host, port, res, None)
+
+    @staticmethod
+    def _format_client_pair_error(exc):
+        """Friendly user message for POST /pair errors (401/429/403/400/network)."""
+        if isinstance(exc, core.AgentError):
+            if exc.code == 401:
+                rem = exc.remaining_attempts
+                if rem == 1:
+                    return "Wrong pairing code \u2014 1 attempt remaining."
+                if rem is not None and rem > 1:
+                    return f"Wrong pairing code \u2014 {rem} attempts remaining."
+                return exc.friendly
+            if exc.code == 429:
+                wait = exc.retry_after
+                if wait is not None and wait > 0:
+                    return f"Too many wrong attempts \u2014 try again in {wait}s."
+                return exc.friendly
+            if exc.code == 403 and "not active" in exc.message.lower():
+                return "Pairing is not active on this PC \u2014 open Pairing on the host first."
+            return exc.friendly or exc.message
+        return str(exc)
+
+    def _client_pair_done(self, state, seq, host, port, res, error):
+        pair_btn = state.get("pair_btn")
+        if (not state.get("alive")
+                or seq != state.get("req_seq")
+                or pair_btn is None
+                or pair_btn.get_parent() is None):
+            return False
+        pair_btn.set_sensitive(True)
+        pair_btn.set_label("Pair")
+        if error is not None:
+            msg = self._format_client_pair_error(error)
+            self._set_client_pair_status(state, msg, "danger")
+            return False
+
+        token = res.get("token") if isinstance(res, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            self._set_client_pair_status(
+                state, "Agent returned an invalid pairing response.", "danger")
+            return False
+        token = token.strip()
+        pc_name = str(res.get("pcName") or host)
+        agent_id = res.get("agentId") if isinstance(res.get("agentId"), str) else ""
+        relay_url = res.get("relayUrl") if isinstance(res.get("relayUrl"), str) else ""
+        dev_tok = res.get("deviceToken") if isinstance(res.get("deviceToken"), str) else ""
+        has_relay = bool(relay_url.strip() and dev_tok.strip())
+
+        self.cfg["host"] = host
+        self.cfg["port"] = int(port)
+        self.cfg["token"] = token
+        self.cfg["agentId"] = agent_id
+        self.cfg["relayUrl"] = relay_url.strip() if has_relay else ""
+        self.cfg["deviceToken"] = dev_tok.strip() if has_relay else ""
+        try:
+            core.save_config(self.cfg)
+        except OSError as exc:
+            self._set_client_pair_status(
+                state, f"Paired, but could not save settings: {exc}", "danger")
+            return False
+
+        # Keep the manual fields in sync so pressing Done preserves the paired config.
+        for key, val in (("host", host), ("port", str(port)), ("token", token)):
+            w = self._set.get(key)
+            if w is not None:
+                w.set_text(val)
+        code_e = state.get("code_entry")
+        if code_e is not None:
+            code_e.set_text("")
+        cur_lbl = state.get("current_lbl")
+        if cur_lbl is not None:
+            cur_lbl.set_text(f"Currently monitoring {pc_name} ({host}:{port})")
+
+        msg = (f"Paired with {pc_name} ({host}:{port}) \u2014 LAN and relay saved."
+               if has_relay else f"Paired with {pc_name} ({host}:{port}) \u2014 saved.")
+        self._set_client_pair_status(state, msg, "success")
+
+        self.snap = None
+        self.last_updated = None
+        self.state = "connecting"
+        if hasattr(self, "_set_conn"):
+            self._set_conn("connecting")
+        if hasattr(self, "_set_stale"):
+            self._set_stale(False)
+        if hasattr(self, "_refresh_visibility"):
+            self._refresh_visibility()
+        if getattr(self, "poller", None) is not None:
+            self.poller.poll_now()
+        hp = getattr(self, "_host_pair", None)
+        if hp is not None and hp.get("alive"):
+            self._refresh_paired_devices(hp)
+        if hasattr(self, "_toast"):
+            self._toast(msg)
+        return False
+
+    def _scan_lan(self, scan_btn, port_e, state=None):
+        st = state if state is not None else getattr(self, "_client_pair", None)
         try:
             port = int(port_e.get_text().strip() or 8770)
-        except ValueError:
+            if not (1 <= port <= 65535):
+                port = 8770
+        except (ValueError, AttributeError):
             port = 8770
+        seq = None
+        if st is not None:
+            st["scan_seq"] = st.get("scan_seq", 0) + 1
+            seq = st["scan_seq"]
         scan_btn.set_sensitive(False)
         scan_btn.set_label("Scanning\u2026")
 
         def worker():
-            found = core.scan_lan(port)
-            GLib.idle_add(self._scan_done, scan_btn, found, port)
+            found = core.scan_lan_pairable(port)
+            GLib.idle_add(self._scan_done, scan_btn, found, port, st, seq)
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True, name="coregauge-lan-scan").start()
 
-    def _scan_done(self, scan_btn, found, port=8770):
+    def _scan_done(self, scan_btn, found, port=8770, state=None, seq=None):
+        st = state if state is not None else getattr(self, "_client_pair", None)
+        if st is not None and (not st.get("alive")
+                               or (seq is not None and seq != st.get("scan_seq"))):
+            return False
+        if scan_btn.get_parent() is None or self._scan_box.get_parent() is None:
+            return False
         scan_btn.set_sensitive(True)
         scan_btn.set_label("Scan LAN")
+        results = list(found or [])
+        if st is not None:
+            st["scan_results"] = results
         for child in self._scan_box.get_children():
             self._scan_box.remove(child)
-        host_e = self._set.get("host")
-        port_e = self._set.get("port")
-        if not found:
+        if not results:
             lbl = self._label("No agents found on the local networks.",
                               "caption")
             self._scan_box.pack_start(lbl, False, False, 0)
         else:
-            hdr = self._label(f"{len(found)} agent(s) found — click to use:",
+            hdr = self._label(f"{len(results)} PC(s) found \u2014 pick one to pair:",
                               "caption")
             self._scan_box.pack_start(hdr, False, False, 0)
-            for r in found:
+            for r in results:
+                rec = dict(r)
+                rec.setdefault("port", port)
                 ev = Gtk.EventBox()
-                inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                 inner.get_style_context().add_class("proc")
-                inner.pack_start(self._label(
-                    f"{r['pcName']} — {r['host']}", "detail"), True, True, 0)
+
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                name_lbl = self._label(str(rec.get("pcName") or "?"), "proc-name")
+                name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                info.pack_start(name_lbl, False, False, 0)
+
+                addr = f"{rec['host']}:{rec['port']}"
+                if rec.get("pairing"):
+                    exp = rec.get("expiresIn", 0)
+                    sub = (f"{addr} \u00b7 code expires in {exp}s"
+                           if isinstance(exp, int) and exp > 0 else addr)
+                elif rec.get("legacy"):
+                    sub = f"{addr} \u00b7 older agent (manual setup)"
+                else:
+                    sub = f"{addr} \u00b7 not pairing right now"
+                sub_lbl = self._label(sub, "caption")
+                sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                info.pack_start(sub_lbl, False, False, 0)
+                inner.pack_start(info, True, True, 0)
+
+                if rec.get("pairing"):
+                    badge = Gtk.Label(label="Ready to pair")
+                    badge.get_style_context().add_class("ready-pill")
+                    badge.set_valign(Gtk.Align.CENTER)
+                    inner.pack_start(badge, False, False, 0)
+
+                pick_btn = Gtk.Button(label="Pair" if rec.get("pairing") else "Select")
+                pick_btn.get_style_context().add_class("btn")
+                if rec.get("pairing"):
+                    pick_btn.get_style_context().add_class("btn-accent")
+                pick_btn.set_valign(Gtk.Align.CENTER)
+                pick_btn.connect(
+                    "clicked",
+                    lambda b, item=rec, s=st: self._select_scanned_host(item, s),
+                )
+                inner.pack_start(pick_btn, False, False, 0)
                 ev.add(inner)
 
-                def pick(w, e, r=r):
-                    if host_e is not None:
-                        host_e.set_text(r["host"])
-                    if port_e is not None:
-                        port_e.set_text(str(port))
+                def _pick_row(w, e, item=rec, s=st):
+                    self._select_scanned_host(item, s)
                     return False
 
-                ev.connect("button-press-event", pick)
+                ev.connect("button-press-event", _pick_row)
                 self._scan_box.pack_start(ev, False, False, 0)
         self._scan_box.show_all()
+        return False
 
     # ---------------------------------------------------------- updates ----
 
@@ -2412,6 +3092,8 @@ class CoreGaugeUI:
             self.poller.resume()
 
     def _on_destroy(self, window):
+        self._stop_client_pairing()
+        self._stop_host_pairing()
         self.poller.stop()
         self._stop_tray()
         Gtk.main_quit()
@@ -2448,6 +3130,21 @@ class CoreGaugeUI:
             self._on_destroy(None)
             return False
         return False
+
+
+def _fmt_pair_timestamp(raw):
+    """Format an RFC3339 timestamp for the paired-devices list (local time)."""
+    text = str(raw or "").strip()
+    if not text:
+        return "\u2014"
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OSError):
+        return text
 
 
 def _set_colored_text(label, text, color_hex):

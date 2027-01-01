@@ -114,10 +114,14 @@ becomes a first-class monitored host:
 2. If a firewall is active (ufw/firewalld), the installer prints the exact
    one-line command to allow the port (e.g. `sudo ufw allow 8770/tcp`).
    This is the #1 reason a phone can't connect — the agent itself is fine.
-3. On the phone: **CoreGauge app → settings → Host = the LAN address the
-   installer printed, Port = 8770, Token = the `token` value from
-   `config.json`**. The GUI's Setup → "This PC — agent" panel shows all
-   three with copy buttons (and a Show/Hide toggle for the token).
+3. **Pair with a 4-digit LAN PIN** (no token copying): run
+   `python3 ~/.local/share/pulse-agent/agent.py --pair` on this PC to show a
+   120-second one-shot code, then pick this PC (or enter its LAN IP and port
+   `8770`) in the CoreGauge app and type the code. Each paired device gets its
+   own revocable token (see [PROTOCOL.md — PIN pairing](PROTOCOL.md#pin-pairing)
+   and [AUTHENTICATION.md](AUTHENTICATION.md#lan-pin-pairing)). Manual setup
+   with Host, Port, and the `token` from `config.json` (also shown in the GUI's
+   Setup → "This PC — agent" panel) keeps working too.
 4. Test first in the phone's browser: `http://<lan-ip>:8770/health`
    should show `{"ok": true, ...}`.
 
@@ -294,10 +298,13 @@ token): the agent falls back to in-memory defaults and logs it.
 
 ## Security model
 
-- Token auth on every route except `/health` and the browser page (constant-time compare).
+- Token auth on every route except `/health`, the browser page, and LAN-only
+  PIN pairing (`/pair/discover`, `/pair`), compared in constant time against
+  the master token or per-device hashed tokens in `paired_devices.json`.
 - The browser page's link has its own key, which reads and does nothing else.
-- Full auth story (LAN token, relay registration, device tokens,
-  server-side entitlement): [AUTHENTICATION.md](AUTHENTICATION.md).
+- Full auth & pairing contract (LAN token, PIN pairing, relay registration,
+  device tokens, server-side entitlement): [AUTHENTICATION.md](AUTHENTICATION.md)
+  and [PROTOCOL.md — PIN pairing](PROTOCOL.md#pin-pairing).
 - Kill guards: never pid ≤ 4, never the agent itself, never its
   supervision chain (parent pid + any cmdline naming `supervise_agent.py`),
   never kernel threads, never a 57-name system denylist (systemd family,

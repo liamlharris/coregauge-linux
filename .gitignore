@@ -39,3 +39,5 @@ Thumbs.db
 relay_secret.json
 # browser page key (per-machine)
 view_key.json
+# paired device tokens (per-machine, hashed)
+paired_devices.json
