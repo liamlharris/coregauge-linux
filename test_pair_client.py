@@ -6,6 +6,7 @@ Runs entirely in-process (ephemeral localhost ports, injected clocks, temp
 paired_devices.json) with zero GTK imports and zero sleeps.
 """
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -891,11 +892,167 @@ def test_config_roundtrip_relay_fields():
             core.CONFIG_PATH = orig_path
 
 
+
+def test_scan_regression_fixes():
+    print("--- 4b. scan regression fixes (Tailscale peers, broad /health fallback, sort order) ---")
+    # 1. parse_tailscale_peers: online CGNAT IPv4 only, skips Self / offline / IPv6 / non-CGNAT
+    sample_ts = json.dumps({
+        "Self": {"TailscaleIPs": ["100.101.130.84", "fd7a:115c:a1e0::1"], "Online": True},
+        "Peer": {
+            "p1": {"TailscaleIPs": ["100.66.162.125", "fd7a:115c:a1e0::2"], "Online": True},
+            "p2": {"TailscaleIPs": ["100.95.218.66"], "Online": False},
+            "p3": {"TailscaleIPs": ["100.73.204.84", "192.168.1.5", "8.8.8.8"], "Online": True},
+            "p4": {"TailscaleIPs": ["100.66.162.125"]},  # duplicate + missing Online -> deduped
+            "p5": {"TailscaleIPs": ["100.120.1.2"]},     # missing Online -> included
+            "p6": "not-a-dict",
+        },
+    })
+    ts_parsed = core.parse_tailscale_peers(sample_ts)
+    check("parse_tailscale_peers keeps online CGNAT IPv4 peers only",
+          ts_parsed == ["100.66.162.125", "100.73.204.84", "100.120.1.2"], ts_parsed)
+    check("parse_tailscale_peers rejects malformed JSON and non-dicts",
+          core.parse_tailscale_peers("{bad") == [] and core.parse_tailscale_peers("[]") == [])
+
+    # 2. _host_sort_key prefers RFC 1918 IPv4 < ::ffff: RFC 1918 < CGNAT < other IPv4 < IPv6 < hostname
+    ordered = sorted(
+        ["box.local", "fd7a::1", "127.0.0.1", "100.66.162.125", "::ffff:192.168.1.10", "192.168.1.10"],
+        key=core._host_sort_key,
+    )
+    check("_host_sort_key orders RFC 1918 before CGNAT, loopback, IPv6, and .local",
+          ordered == ["192.168.1.10", "::ffff:192.168.1.10", "100.66.162.125",
+                      "127.0.0.1", "fd7a::1", "box.local"],
+          ordered)
+
+    # 3. Broad /health fallback matrix + targeted vs sweep timeout + Tailscale peer inclusion
+    servers = []
+
+    def make_raw_fake(routes):
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, raw_body = routes.get(self.path, (404, b'{"error":"not found"}'))
+                if isinstance(raw_body, dict):
+                    raw_body = json.dumps(raw_body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_body)))
+                self.end_headers()
+                self.wfile.write(raw_body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        s = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        servers.append(s)
+        return s.server_address[1]
+
+    try:
+        health_ok = lambda name, aid="": (200, {"ok": True, "version": 1, "pcName": name, "agentId": aid})
+        host_to_port = {
+            "192.168.1.60": make_raw_fake({"/pair/discover": (400, {"error": "bad"}), "/health": health_ok("H400")}),
+            "192.168.1.61": make_raw_fake({"/pair/discover": (403, {"error": "forbidden"}), "/health": health_ok("H403")}),
+            "192.168.1.62": make_raw_fake({"/pair/discover": (405, {"error": "method"}), "/health": health_ok("H405")}),
+            "192.168.1.63": make_raw_fake({"/pair/discover": (500, {"error": "boom"}), "/health": health_ok("H500")}),
+            "192.168.1.64": make_raw_fake({"/pair/discover": (501, {"error": "nope"}), "/health": health_ok("H501")}),
+            "192.168.1.65": make_raw_fake({"/pair/discover": (200, {"ok": False}), "/health": health_ok("HOkFalse")}),
+            "192.168.1.66": make_raw_fake({"/pair/discover": (200, b"{not-json"), "/health": health_ok("HBadJson")}),
+            "192.168.1.67": make_raw_fake({"/pair/discover": (200, {"ok": True, "pcName": "OmitPair", "agentId": "aid-omit"})}),
+            "192.168.1.68": make_raw_fake({"/pair/discover": (200, {"ok": True, "pcName": "SharedBox", "agentId": "aid-shared", "pairing": False})}),
+            "100.66.162.125": make_raw_fake({"/pair/discover": (200, {"ok": True, "pcName": "SharedBox", "agentId": "aid-shared", "pairing": False})}),
+            "100.73.204.84": make_raw_fake({"/health": health_ok("TsTimeout", "aid-ts-to")}),
+        }
+        timeout_hosts = {"100.73.204.84", "192.168.1.69"}
+        health_calls = []
+        seen_timeouts = {}
+        orig_cls = core.AgentClient
+        orig_ts = core.tailscale_peers
+
+        class _RegClient(orig_cls):
+            def __init__(self, host, port, tok=None, timeout=5.0):
+                self._virtual_host = host
+                seen_timeouts[host] = timeout
+                mapped_port = host_to_port.get(host, 1)
+                super().__init__("127.0.0.1" if host in host_to_port else host,
+                                 mapped_port, tok, timeout=timeout)
+
+            def pair_discover(self, timeout=None):
+                if self._virtual_host in timeout_hosts:
+                    raise core.AgentError(0, "timed out", "timed out")
+                return super().pair_discover(timeout=timeout)
+
+            def health(self):
+                health_calls.append(self._virtual_host)
+                if self._virtual_host == "192.168.1.69":
+                    return {"ok": True, "pcName": "ShouldNotFallback", "agentId": ""}
+                return super().health()
+
+        core.AgentClient = _RegClient
+        core.tailscale_peers = lambda timeout=2.0: ["100.66.162.125", "100.73.204.84"]
+        try:
+            # Explicit hosts fallback matrix + omitted pairing
+            res = core.scan_lan_pairable(
+                port=8770,
+                timeout=0.5,
+                workers=8,
+                hosts=[
+                    "192.168.1.60", "192.168.1.61", "192.168.1.62",
+                    "192.168.1.63", "192.168.1.64", "192.168.1.65",
+                    "192.168.1.66", "192.168.1.67",
+                ],
+            )
+            by_h = {r["host"]: r for r in res}
+            check("HTTP 400/403/405/500/501 and 200 ok:false / bad JSON all fall back to /health",
+                  all(by_h.get(h, {}).get("legacy") is True for h in (
+                      "192.168.1.60", "192.168.1.61", "192.168.1.62",
+                      "192.168.1.63", "192.168.1.64", "192.168.1.65", "192.168.1.66",
+                  )) and len(res) == 8,
+                  res)
+            check("200 ok:true with omitted pairing stays modern (legacy=False, pairing=False)",
+                  by_h.get("192.168.1.67", {}).get("legacy") is False
+                  and by_h.get("192.168.1.67", {}).get("pairing") is False
+                  and by_h.get("192.168.1.67", {}).get("expiresIn") == 0,
+                  by_h.get("192.168.1.67"))
+
+            # Sweep nets + include_tailscale=True: sweep timeout does NOT fall back;
+            # Tailscale timeout DOES fall back with TARGETED_SCAN_TIMEOUT;
+            # RFC 1918 sorts before CGNAT for same pcName while duplicateAgentId=True is kept.
+            health_calls.clear()
+            seen_timeouts.clear()
+            net = ipaddress.IPv4Network("192.168.1.68/30")  # hosts: .69 (timeout), .70 (dead)
+            res_ts = core.scan_lan_pairable(
+                port=8770,
+                timeout=0.5,
+                workers=8,
+                nets=[net],
+                extra_hosts=["192.168.1.68"],
+                include_tailscale=True,
+            )
+            check("sweep timeout host does not trigger /health fallback",
+                  "192.168.1.69" not in health_calls, health_calls)
+            check("Tailscale peer uses targeted timeout and falls back to /health on timeout",
+                  seen_timeouts.get("100.73.204.84", 0) >= core.TARGETED_SCAN_TIMEOUT
+                  and any(r["host"] == "100.73.204.84" and r["legacy"] is True for r in res_ts),
+                  (seen_timeouts, res_ts))
+            shared = [r for r in res_ts if r["pcName"] == "SharedBox"]
+            check("RFC 1918 sorts before CGNAT and both keep duplicateAgentId=True",
+                  [r["host"] for r in shared] == ["192.168.1.68", "100.66.162.125"]
+                  and all(r.get("duplicateAgentId") is True for r in shared),
+                  shared)
+        finally:
+            core.AgentClient = orig_cls
+            core.tailscale_peers = orig_ts
+    finally:
+        for s in servers:
+            s.shutdown()
+            s.server_close()
+
+
 def main():
     test_is_lan_host()
     test_normalize_code()
     test_agent_client_and_live_revoke()
     test_scan_lan_pairable_and_relay_passthrough()
+    test_scan_regression_fixes()
     test_post_pair_verification_and_slow_timeout()
     test_config_roundtrip_relay_fields()
     print(f"\n=== test_pair_client: {PASS} passed, {FAIL} failed ===")

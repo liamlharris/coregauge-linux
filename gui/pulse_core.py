@@ -80,13 +80,17 @@ PAIR_TIMEOUT = 15.0
 PAIRING_PROOF_DOMAIN = "coregauge-pair-v1"
 PAIRING_PBKDF2_ITERATIONS = 100000
 PAIRING_PBKDF2_DKLEN = 32
-_LAN_V4_NETS = (
+_RFC1918_V4_NETS = (
     ipaddress.IPv4Network("10.0.0.0/8"),       # RFC 1918
     ipaddress.IPv4Network("172.16.0.0/12"),    # RFC 1918
     ipaddress.IPv4Network("192.168.0.0/16"),   # RFC 1918
+)
+_CGNAT_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")  # CGNAT / Tailscale (RFC 6598)
+TARGETED_SCAN_TIMEOUT = 2.0
+_LAN_V4_NETS = _RFC1918_V4_NETS + (
     ipaddress.IPv4Network("127.0.0.0/8"),      # Loopback
     ipaddress.IPv4Network("169.254.0.0/16"),   # Link-local
-    ipaddress.IPv4Network("100.64.0.0/10"),    # CGNAT / Tailscale (RFC 6598)
+    _CGNAT_V4_NET,
 )
 _LAN_V6_NETS = (
     ipaddress.IPv6Network("::1/128"),          # Loopback
@@ -1007,12 +1011,79 @@ def scan_lan(port=8770, timeout=0.5, workers=64, nets=None):
     return found
 
 
-def _host_sort_key(host):
+def parse_tailscale_peers(raw_json):
+    """Extract online Tailscale/CGNAT IPv4 peer addresses from `tailscale status --json`.
+
+    Skips `Self` (already reachable locally) and peers explicitly marked offline.
+    Never sweeps 100.64.0.0/10.
+    """
     try:
-        ip = ipaddress.ip_address(_strip_host_brackets(host))
-        return (0, ip.version, ip.packed, str(host))
+        data = json.loads(raw_json) if isinstance(raw_json, (str, bytes, bytearray)) else raw_json
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    peers = data.get("Peer")
+    if not isinstance(peers, dict):
+        return []
+    out = []
+    seen = set()
+    for peer in peers.values():
+        if not isinstance(peer, dict) or peer.get("Online") is False:
+            continue
+        ips = peer.get("TailscaleIPs")
+        if not isinstance(ips, list):
+            continue
+        for raw_ip in ips:
+            if not isinstance(raw_ip, str):
+                continue
+            try:
+                ip = ipaddress.ip_address(raw_ip.strip())
+            except ValueError:
+                continue
+            if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_V4_NET:
+                ip_str = str(ip)
+                if ip_str not in seen:
+                    seen.add(ip_str)
+                    out.append(ip_str)
+    return out
+
+
+def tailscale_peers(timeout=2.0):
+    """Best-effort online Tailscale IPv4 peers from `tailscale status --json`."""
+    try:
+        proc = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return parse_tailscale_peers(proc.stdout)
+
+
+def _host_sort_key(host):
+    raw = _strip_host_brackets(host)
+    ip_candidate = raw.split("%", 1)[0] if "%" in raw else raw
+    try:
+        ip = ipaddress.ip_address(ip_candidate)
     except ValueError:
-        return (1, 0, b"", str(host).lower())
+        return (4, 0, b"", str(host).lower())
+    is_mapped = 0
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+            is_mapped = 1
+        else:
+            return (3, 0, ip.packed, str(host).lower())
+    if any(ip in net for net in _RFC1918_V4_NETS):
+        cls = 0
+    elif ip in _CGNAT_V4_NET:
+        cls = 1
+    else:
+        cls = 2
+    return (cls, is_mapped, ip.packed, str(host).lower())
 
 
 def _normalized_endpoint_key(host, port):
@@ -1022,28 +1093,77 @@ def _normalized_endpoint_key(host, port):
     return (h, int(port))
 
 
-def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None):
-    """Sweep /pair/discover across local LANs (with legacy fallback to /health
-    when /pair/discover returns 401 or 404). Deduplicates strictly by normalized
-    (host, port) — never collapses distinct IPs by unauthenticated agentId — and
-    flags entries sharing a non-empty agentId across distinct endpoints with
-    duplicateAgentId=True.
+def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None,
+                      extra_hosts=None, include_tailscale=None):
+    """Sweep /pair/discover across local LANs plus targeted Tailscale/saved peers,
+    falling back to /health on any HTTP response or malformed/ok:false discovery
+    payload (and on recoverable socket errors/timeouts for targeted hosts).
+    Deduplicates strictly by normalized (host, port) — never collapses distinct
+    IPs by unauthenticated agentId — and flags entries sharing a non-empty
+    agentId across distinct endpoints with duplicateAgentId=True.
 
     Returns [{host, port, pcName, agentId, pairing, expiresIn, legacy,
-    duplicateAgentId}, ...] sorted with pairing-ready hosts first.
+    duplicateAgentId}, ...] sorted with pairing-ready hosts first and RFC 1918
+    LAN IPv4s ahead of Tailscale/CGNAT IPv4s and hostnames.
     """
     port = int(port)
+    timeout = float(timeout)
+    targeted_timeout = max(timeout, TARGETED_SCAN_TIMEOUT)
+    target_map = {}
+
+    def _add_target(raw_host, is_targeted, probe_timeout):
+        h = str(raw_host).strip()
+        if not h or not is_lan_host(h):
+            return
+        prev = target_map.get(h)
+        if prev is None:
+            target_map[h] = (is_targeted, probe_timeout)
+        else:
+            target_map[h] = (prev[0] or is_targeted, max(prev[1], probe_timeout))
+
+    nets_was_none = nets is None
     if hosts is None:
         nets = local_networks() if nets is None else nets
-        target_hosts = [str(h) for net in nets for h in net.hosts()]
+        for net in nets:
+            for h in net.hosts():
+                _add_target(h, False, timeout)
     else:
-        target_hosts = [str(h).strip() for h in hosts if str(h).strip()]
-    target_hosts = [h for h in target_hosts if is_lan_host(h)]
+        for h in hosts:
+            _add_target(h, True, timeout)
 
-    def probe(host):
-        client = AgentClient(host, port, "", timeout=timeout)
+    should_ts = (nets_was_none and hosts is None) if include_tailscale is None else bool(include_tailscale)
+    if should_ts:
+        for h in tailscale_peers():
+            _add_target(h, True, targeted_timeout)
+
+    for h in (extra_hosts or ()):
+        _add_target(h, True, targeted_timeout)
+
+    target_entries = [(h, meta[0], meta[1]) for h, meta in target_map.items()]
+
+    def _health_fallback(client, host):
         try:
-            d = client.pair_discover(timeout=timeout)
+            h = client.health()
+            if h.get("ok") is True:
+                return {
+                    "host": host,
+                    "port": port,
+                    "pcName": str(h.get("pcName") or "?"),
+                    "agentId": str(h.get("agentId") or ""),
+                    "pairing": False,
+                    "expiresIn": 0,
+                    "legacy": True,
+                }
+        except Exception:
+            return None
+        return None
+
+    def probe(entry):
+        host, is_targeted, probe_timeout = entry
+        client = AgentClient(host, port, "", timeout=probe_timeout)
+        fallback = False
+        try:
+            d = client.pair_discover(timeout=probe_timeout)
             if d.get("ok") is True:
                 pairing = bool(d.get("pairing", False))
                 raw_exp = d.get("expiresIn", 0)
@@ -1058,30 +1178,29 @@ def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None)
                     "expiresIn": exp,
                     "legacy": False,
                 }
+            fallback = True
         except AgentError as exc:
-            if exc.code in (401, 404):
-                try:
-                    h = client.health()
-                    if h.get("ok") is True:
-                        return {
-                            "host": host,
-                            "port": port,
-                            "pcName": str(h.get("pcName") or "?"),
-                            "agentId": str(h.get("agentId") or ""),
-                            "pairing": False,
-                            "expiresIn": 0,
-                            "legacy": True,
-                        }
-                except Exception:
-                    return None
+            if exc.code >= 200:
+                fallback = True
+            elif is_targeted and exc.code == 0 and exc.message != "pairing is LAN-only":
+                cause = exc.__cause__
+                is_refused = (
+                    isinstance(cause, ConnectionRefusedError)
+                    or isinstance(getattr(cause, "reason", None), ConnectionRefusedError)
+                    or "connection refused" in (exc.message or "").lower()
+                )
+                if not is_refused:
+                    fallback = True
         except Exception:
             return None
+        if fallback:
+            return _health_fallback(client, host)
         return None
 
     raw_found = []
-    if target_hosts:
+    if target_entries:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
-            for res in ex.map(probe, target_hosts):
+            for res in ex.map(probe, target_entries):
                 if res:
                     raw_found.append(res)
 
@@ -1592,14 +1711,16 @@ def cmd_smoke(host=None, port=0, tok=None):
 
 def cmd_scan(port=8770):
     nets = local_networks()
-    hosts = sum(1 for net in nets for _ in net.hosts())
+    ts_hosts = tailscale_peers()
+    hosts = sum(1 for net in nets for _ in net.hosts()) + len(ts_hosts)
     print(f"scanning {hosts} host(s) on {len(nets)} network(s) for :{port} agents…")
-    found = scan_lan(port)
+    found = scan_lan_pairable(port, nets=nets, extra_hosts=ts_hosts, include_tailscale=False)
     if not found:
         print("none found — is an agent running? (check the Setup panel)")
         return 0
     for r in found:
-        print(f"  {r['pcName']} @ {r['host']}:{port}")
+        tag = " [ready to pair]" if r.get("pairing") else (" [legacy]" if r.get("legacy") else "")
+        print(f"  {r['pcName']} @ {r['host']}:{port}{tag}")
     print(f"{len(found)} agent(s) found")
     return 0
 

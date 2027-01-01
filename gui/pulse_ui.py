@@ -2746,8 +2746,11 @@ class CoreGaugeUI:
         scan_btn.set_sensitive(False)
         scan_btn.set_label("Scanning\u2026")
 
+        saved_host = str((getattr(self, "cfg", None) or {}).get("host") or "").strip()
+        extra_hosts = [saved_host] if saved_host else None
+
         def worker():
-            found = core.scan_lan_pairable(port)
+            found = core.scan_lan_pairable(port, extra_hosts=extra_hosts)
             GLib.idle_add(self._scan_done, scan_btn, found, port, st, seq)
 
         threading.Thread(target=worker, daemon=True, name="coregauge-lan-scan").start()
