@@ -74,7 +74,12 @@ _SKIP_IFACES = ("lo", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "
 
 _PIN_4_ASCII_RE = re.compile(r"^[0-9]{4}$")
 _LOCAL_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+PAIR_TIMEOUT = 15.0
+PAIRING_PROOF_DOMAIN = "coregauge-pair-v1"
+PAIRING_PBKDF2_ITERATIONS = 100000
+PAIRING_PBKDF2_DKLEN = 32
 _LAN_V4_NETS = (
     ipaddress.IPv4Network("10.0.0.0/8"),       # RFC 1918
     ipaddress.IPv4Network("172.16.0.0/12"),    # RFC 1918
@@ -201,6 +206,95 @@ def is_lan_host(host):
     return False
 
 
+def normalize_pair_ip(ip):
+    """Normalize an IP literal for host-bound pairing proof derivation.
+
+    Strips brackets, %zone suffixes, ::ffff: IPv4-mapped prefixes, and
+    lowercases IPv6 addresses so client and host derive identical salts.
+    """
+    if not isinstance(ip, str):
+        return ""
+    s = ip.strip()
+    if not s:
+        return ""
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    s = s.lower()
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    try:
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(addr).lower()
+    except ValueError:
+        return s
+
+
+def compute_pairing_proof(pin, local_ip, port, nonce):
+    """Derive the host-bound PBKDF2-HMAC-SHA256 pairing proof (64 lowercase hex)."""
+    norm_ip = normalize_pair_ip(local_ip)
+    salt = f"{PAIRING_PROOF_DOMAIN}|{norm_ip}|{int(port)}|{nonce}".encode("utf-8")
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        pin.encode("ascii"),
+        salt,
+        PAIRING_PBKDF2_ITERATIONS,
+        dklen=PAIRING_PBKDF2_DKLEN,
+    ).hex()
+
+
+def resolve_lan_ip(host, port):
+    """Resolve a LAN host or IP literal to (connect_host, normalized_proof_ip).
+
+    Hostnames (.local, localhost) are resolved once via getaddrinfo so
+    /pair/discover, POST /pair, /health, and /snapshot all connect to the
+    exact LAN IP literal bound into the PBKDF2 proof.
+    """
+    if not is_lan_host(host):
+        raise AgentError(0, "pairing is LAN-only",
+                         "PIN pairing is only allowed for hosts on your local network")
+    h = _strip_host_brackets(host)
+    ip_candidate = h.split("%", 1)[0] if "%" in h else h
+    try:
+        ip_obj = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        proof_ip = normalize_pair_ip(h)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            return (proof_ip, proof_ip)
+        return (h if "%" in h else proof_ip, proof_ip)
+
+    try:
+        infos = socket.getaddrinfo(h, int(port), 0, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise AgentError(0, str(exc),
+                         f"Can't resolve {host} \u2014 {exc}") from exc
+
+    v4_candidates = []
+    v6_candidates = []
+    for family, _socktype, _proto, _canon, sockaddr in infos:
+        cand = sockaddr[0]
+        if not is_lan_host(cand):
+            continue
+        if family == socket.AF_INET:
+            v4_candidates.append(cand)
+        elif family == socket.AF_INET6:
+            v6_candidates.append(cand)
+
+    chosen = (v4_candidates[0] if v4_candidates
+              else (v6_candidates[0] if v6_candidates else None))
+    if not chosen:
+        raise AgentError(0, "pairing is LAN-only",
+                         "PIN pairing is only allowed for hosts on your local network")
+    proof_ip = normalize_pair_ip(chosen)
+    return (chosen if "%" in chosen else proof_ip, proof_ip)
+
+
 def _format_url_host(host):
     """Wrap raw IPv6 literals in brackets for http://host:port URLs."""
     h = _strip_host_brackets(host)
@@ -209,9 +303,13 @@ def _format_url_host(host):
     return h
 
 
-def pair_uri(host, port, token, name=""):
-    code = pair_code(host, port, token)
-    q = {"v": "1", "host": host, "port": str(int(port)), "code": code, "token": token}
+def pair_uri(host, port, token, name="", code=None):
+    q = {"v": "1", "host": host, "port": str(int(port)), "token": token}
+    if code is not None and str(code).strip() != "":
+        norm = normalize_code(str(code))
+        if norm is None:
+            raise ValueError("Invalid 4-digit pairing code")
+        q["code"] = norm
     if name:
         q["name"] = name
     return "coregauge://pair?" + urllib.parse.urlencode(q)
@@ -246,13 +344,9 @@ def parse_pair_uri(raw):
         raise ValueError("Missing or invalid port")
     if not host or not token:
         raise ValueError("Missing host or token")
-    if qs.get("relay") and qs.get("deviceToken"):
-        # agent --relay-pair link: code= is a random PIN to match, not the LAN hash
-        return {"host": host, "port": port, "token": token, "code": code_in, "name": name}
-    expected = pair_code(host, port, token)
-    if code_in and code_in != expected:
-        raise ValueError("4-digit code mismatch — verify pairing link")
-    return {"host": host, "port": port, "token": token, "code": expected, "name": name}
+    if code_in and not _PIN_4_ASCII_RE.fullmatch(code_in):
+        raise ValueError("Invalid 4-digit pairing code")
+    return {"host": host, "port": port, "token": token, "code": code_in, "name": name}
 
 
 def load_config():
@@ -495,15 +589,18 @@ class AgentClient:
         self.token = tok or ""
         self.timeout = timeout
 
-    def _request(self, method, path, body=None, auth=False, timeout=None):
-        url = f"http://{_format_url_host(self.host)}:{self.port}{path}"
+    def _request(self, method, path, body=None, auth=False, timeout=None,
+                 host_override=None, token_override=None):
+        req_host = self.host if host_override is None else host_override
+        req_token = self.token if token_override is None else token_override
+        url = f"http://{_format_url_host(req_host)}:{self.port}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         req.add_header("Connection", "close")
-        if auth and self.token:
-            req.add_header("X-Pulse-Token", self.token)
+        if auth and req_token:
+            req.add_header("X-Pulse-Token", req_token)
         try:
             with _NO_PROXY_OPENER.open(req, timeout=timeout or self.timeout) as resp:
                 raw, code = resp.read(), resp.status
@@ -512,13 +609,13 @@ class AgentClient:
         except urllib.error.URLError as exc:
             reason = getattr(exc.reason, "strerror", None) or str(exc.reason)
             raise AgentError(0, reason,
-                             f"Can't reach {self.host}:{self.port} \u2014 {reason}") from exc
+                             f"Can't reach {req_host}:{self.port} \u2014 {reason}") from exc
         except http.client.HTTPException as exc:
             raise AgentError(0, str(exc),
-                             f"Bad response from {self.host}:{self.port} \u2014 {exc}") from exc
+                             f"Bad response from {req_host}:{self.port} \u2014 {exc}") from exc
         except (socket.timeout, TimeoutError, OSError) as exc:
             raise AgentError(0, str(exc),
-                             f"Can't reach {self.host}:{self.port} \u2014 timed out") from exc
+                             f"Can't reach {req_host}:{self.port} \u2014 timed out") from exc
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except (ValueError, UnicodeDecodeError):
@@ -560,8 +657,10 @@ class AgentClient:
                              "Pairing discovery is only allowed on the local network")
         return self._request("GET", "/pair/discover", auth=False, timeout=timeout)
 
-    def pair(self, code, label=None, timeout=None):
-        """POST /pair (unauthenticated, LAN-only): redeem a 4-digit PIN."""
+    def pair(self, code, label=None, timeout=PAIR_TIMEOUT, expected_agent_id=None):
+        """POST /pair (unauthenticated, LAN-only): redeem a 4-digit PIN via
+        host-bound PBKDF2-HMAC-SHA256 proof, then verify agentId + /health +
+        /snapshot on the resolved IP before returning."""
         if not is_lan_host(self.host):
             raise AgentError(0, "pairing is LAN-only",
                              "PIN pairing is only allowed for hosts on your local network")
@@ -569,11 +668,54 @@ class AgentClient:
         if norm is None:
             raise AgentError(400, "invalid pairing code format",
                              "Enter a 4-digit pairing code")
-        body = {"code": norm}
+        pair_timeout = PAIR_TIMEOUT if timeout is None else float(timeout)
+        connect_host, proof_ip = resolve_lan_ip(self.host, self.port)
+
+        try:
+            disc = self._request("GET", "/pair/discover", auth=False,
+                                 timeout=pair_timeout, host_override=connect_host)
+        except AgentError as exc:
+            friendly = exc.friendly
+            if exc.code == 404:
+                friendly = ("This agent does not support PIN pairing \u2014 "
+                            "update the agent or use manual setup")
+            elif exc.code == 403 and "lan-only" in exc.message.lower():
+                friendly = "PIN pairing is only available on the local network"
+            raise AgentError(exc.code, exc.message, friendly, payload=exc.payload) from exc
+
+        if disc.get("ok") is not True:
+            raise AgentError(0, "invalid discovery response",
+                             "Agent returned an invalid discovery response")
+
+        exp_aid = (expected_agent_id.strip()
+                   if isinstance(expected_agent_id, str) else "")
+        disc_aid = (disc.get("agentId").strip()
+                    if isinstance(disc.get("agentId"), str) else "")
+        if exp_aid and disc_aid and disc_aid != exp_aid:
+            raise AgentError(
+                409, "agent id mismatch",
+                "This PC's identity did not match the selected host \u2014 "
+                "scan again and verify the IP address",
+            )
+        if disc.get("pairing") is not True:
+            raise AgentError(
+                403, "pairing not active",
+                "Pairing is not active on this PC \u2014 open Pairing on the host first",
+            )
+        nonce = disc.get("pairNonce")
+        if not isinstance(nonce, str) or not _HEX32_RE.fullmatch(nonce):
+            raise AgentError(
+                400, "host-bound pairing proof required",
+                "Update the CoreGauge agent on this PC to use PIN pairing",
+            )
+
+        proof = compute_pairing_proof(norm, proof_ip, self.port, nonce)
+        body = {"proof": proof, "nonce": nonce}
         if label is not None:
             body["label"] = label
         try:
-            return self._request("POST", "/pair", body, auth=False, timeout=timeout)
+            res = self._request("POST", "/pair", body, auth=False,
+                                timeout=pair_timeout, host_override=connect_host)
         except AgentError as exc:
             friendly = exc.friendly
             msg_l = exc.message.lower()
@@ -594,14 +736,75 @@ class AgentClient:
             elif exc.code == 403:
                 if "not active" in msg_l:
                     friendly = "Pairing is not active on this PC \u2014 open Pairing on the host first"
+                elif "session changed" in msg_l:
+                    friendly = "Pairing code changed on this PC \u2014 try again with the current code"
                 elif "lan-only" in msg_l:
                     friendly = "PIN pairing is only available on the local network"
-            elif exc.code == 400 and "code" in msg_l:
-                friendly = "Enter a 4-digit pairing code"
+            elif exc.code == 400 and ("code" in msg_l or "proof" in msg_l):
+                friendly = "Pairing proof was rejected \u2014 check the 4-digit code or update the agent"
             elif exc.code == 404:
                 friendly = ("This agent does not support PIN pairing \u2014 "
                             "update the agent or use manual setup")
             raise AgentError(exc.code, exc.message, friendly, payload=exc.payload) from exc
+
+        token = res.get("token") if isinstance(res, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise AgentError(0, "invalid pairing response",
+                             "Agent returned an invalid pairing response")
+        token = token.strip()
+        resp_aid = (res.get("agentId").strip()
+                    if isinstance(res.get("agentId"), str) else "")
+        if exp_aid and resp_aid != exp_aid:
+            raise AgentError(
+                409, "agent id mismatch",
+                "Pairing response did not match the selected PC \u2014 credentials were not saved",
+            )
+        if disc_aid and resp_aid != disc_aid:
+            raise AgentError(
+                409, "agent id mismatch",
+                "Pairing response did not match the discovered PC \u2014 credentials were not saved",
+            )
+
+        expected_id = exp_aid or resp_aid or disc_aid
+        try:
+            health = self._request("GET", "/health", auth=False,
+                                   timeout=pair_timeout, host_override=connect_host)
+        except AgentError as exc:
+            raise AgentError(
+                exc.code, f"post-pair health check failed: {exc.message}",
+                "Could not verify the paired PC (/health) \u2014 credentials were not saved",
+                payload=exc.payload,
+            ) from exc
+        if health.get("ok") is not True:
+            raise AgentError(
+                0, "post-pair health check failed",
+                "Could not verify the paired PC (/health) \u2014 credentials were not saved",
+            )
+        health_aid = (health.get("agentId").strip()
+                      if isinstance(health.get("agentId"), str) else "")
+        if expected_id and health_aid != expected_id:
+            raise AgentError(
+                409, "agent id mismatch",
+                "PC identity mismatch during verification \u2014 credentials were not saved",
+            )
+
+        try:
+            snap = self._request("GET", "/snapshot", auth=True,
+                                 timeout=pair_timeout, host_override=connect_host,
+                                 token_override=token)
+        except AgentError as exc:
+            raise AgentError(
+                exc.code, f"post-pair snapshot verification failed: {exc.message}",
+                "Paired token failed verification on this PC \u2014 credentials were not saved",
+                payload=exc.payload,
+            ) from exc
+        if not isinstance(snap, dict) or not isinstance(snap.get("pcName"), str):
+            raise AgentError(
+                0, "post-pair snapshot verification failed",
+                "Paired token returned an invalid snapshot \u2014 credentials were not saved",
+            )
+
+        return res
 
     def pair_start(self, timeout=None):
         """POST /pair/start (authenticated, loopback-only): start/rotate 120 s PIN."""
@@ -812,12 +1015,22 @@ def _host_sort_key(host):
         return (1, 0, b"", str(host).lower())
 
 
+def _normalized_endpoint_key(host, port):
+    h = normalize_pair_ip(host)
+    if h.endswith("."):
+        h = h[:-1]
+    return (h, int(port))
+
+
 def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None):
     """Sweep /pair/discover across local LANs (with legacy fallback to /health
-    when /pair/discover returns 401 or 404). Deduplicates by agentId.
+    when /pair/discover returns 401 or 404). Deduplicates strictly by normalized
+    (host, port) — never collapses distinct IPs by unauthenticated agentId — and
+    flags entries sharing a non-empty agentId across distinct endpoints with
+    duplicateAgentId=True.
 
-    Returns [{host, port, pcName, agentId, pairing, expiresIn, legacy}, ...]
-    sorted with pairing-ready hosts first.
+    Returns [{host, port, pcName, agentId, pairing, expiresIn, legacy,
+    duplicateAgentId}, ...] sorted with pairing-ready hosts first.
     """
     port = int(port)
     if hosts is None:
@@ -873,17 +1086,26 @@ def scan_lan_pairable(port=8770, timeout=0.5, workers=64, nets=None, hosts=None)
                     raw_found.append(res)
 
     def _rank(rec):
-        # Lower tuple wins when deduplicating the same agentId across interfaces.
+        # Lower tuple wins when the exact same (host, port) was probed twice.
         return (rec["legacy"], not rec["pairing"], -rec["expiresIn"], _host_sort_key(rec["host"]))
 
     deduped = {}
     for rec in raw_found:
-        key = ("id", rec["agentId"]) if rec["agentId"] else ("host", rec["host"], rec["port"])
+        key = _normalized_endpoint_key(rec["host"], rec["port"])
         prev = deduped.get(key)
         if prev is None or _rank(rec) < _rank(prev):
             deduped[key] = rec
 
     found = list(deduped.values())
+    id_counts = {}
+    for rec in found:
+        aid = rec.get("agentId") or ""
+        if aid:
+            id_counts[aid] = id_counts.get(aid, 0) + 1
+    for rec in found:
+        aid = rec.get("agentId") or ""
+        rec["duplicateAgentId"] = bool(aid and id_counts.get(aid, 0) > 1)
+
     found.sort(key=lambda r: (not r["pairing"], r["pcName"].lower(), _host_sort_key(r["host"])))
     return found
 

@@ -418,6 +418,10 @@ the relay (`POST /agent/device-tokens`, agent-authed, same as `--relay-pair`).
 - Entitlement is **not** decided here: the token only lets the phone reach the
   relay, which still answers 402 until the phone posts a valid receipt to
   `POST /device/entitlement`, and again after that mark expires.
+- When called with a scoped paired-device token (rather than the master
+  `config.json` token), the minted `deviceTokenId` is also appended to that
+  device's `relayDeviceTokenIds` list in `paired_devices.json` so revoking the
+  device via `POST /pair/revoke` also revokes its relay token.
 - AUDIT-logged as `AUDIT RELAY-DEVICE-TOKEN deviceTokenId=<id> from <ip>`;
   the token itself is never logged.
 
@@ -504,12 +508,17 @@ pairing-capable hosts and whether a PIN session is currently active.
        "pcName": "DESKTOP-XXXX",
        "agentId": "3f2b9c7e-... (uuid4)",
        "pairing": true,
-       "expiresIn": 114
+       "expiresIn": 114,
+       "pairNonce": "0123456789abcdef0123456789abcdef"
      }
      ```
 - `pairing` is `true` only while an active, unconsumed, unexpired, unlocked PIN
   session exists; `expiresIn` is `ceil(remaining monotonic seconds)` clamped to
   `1..120`, or `0` when `pairing` is `false`.
+- `pairNonce` is a fresh 16-byte CSPRNG value encoded as 32 lowercase hex
+  characters generated on each `POST /pair/start`. It is included **only** while
+  `pairing` is `true`, and omitted when `pairing` is `false` (cleared on expiry,
+  consumption, or lockout).
 - **Never exposes the PIN**: `code` is never present in this response.
 - **Idle discipline**: does NOT call `noteClient` / `note_activity()`, so LAN
   sweeps keep the idle sampler at its 60 s cadence (same rule as `GET /health`).
@@ -565,10 +574,18 @@ against the agent's own `paired_devices.json` flushes).
   5. Validate `id` is a non-empty string, else `400 {"ok": false, "error": "invalid device id"}`.
   6. Remove the entry from `paired_devices` under its lock and flush
      `paired_devices.json` atomically (`0600`). If not found, return
-     `404 {"ok": false, "error": "device not found"}`; otherwise audit-log
-     `AUDIT PAIR REVOKE: clientId=<id> from <ip>` and return `200`:
+     `404 {"ok": false, "error": "device not found"}`.
+  7. Best-effort revoke every relay `deviceTokenId` stored on the removed entry
+     via `DELETE /agent/device-tokens/{id}` (~5 s timeout per call; HTTP `200`
+     and `404` count as revoked; failures are logged without secrets and never
+     block local revocation).
+  8. If `view_key.json` exists (`_view_key()` is non-null), rotate the browser
+     view key (`make_view_key(renew=True)`) so any previously shared view link
+     stops working immediately. If no `view_key.json` exists, it is NOT created.
+  9. Audit-log `AUDIT PAIR REVOKE: clientId=<id> relayRevoked=<bool> viewLinkInvalidated=<bool> from <ip>`
+     and return `200`:
      ```json
-     {"ok": true, "id": "<clientId>"}
+     {"ok": true, "id": "<clientId>", "relayRevoked": true, "viewLinkInvalidated": false}
      ```
      (`503 {"ok": false, "error": "pairing store unavailable"}` if the store is
      uninitialized.) Local GUIs fall back to editing `paired_devices.json`
@@ -576,43 +593,64 @@ against the agent's own `paired_devices.json` flushes).
 
 ### POST /pair  (no auth, LAN only)
 
-Redeems the active 4-digit PIN for a newly minted per-device scoped token.
+Redeems the active 4-digit PIN via a host-bound PBKDF2-HMAC-SHA256 proof for a
+newly minted per-device scoped token. Plaintext `"code"` is never sent on the
+wire so a rogue LAN host cannot forward a captured PIN to the real PC.
 
-- **Request body**: `{"code": "0482", "label": "Liam's iPhone"}`
-  - `code` (required string): all whitespace and ASCII hyphens (`-`) are
-    stripped, then the result must match `^[0-9]{4}$` (4 ASCII digits).
+- **Request body**:
+  `{"proof": "<64 lowercase hex>", "nonce": "<32 lowercase hex>", "label": "Liam's iPhone"}`
+  - `proof` (required string, `^[0-9a-f]{64}$`):
+    `PBKDF2-HMAC-SHA256(password=pin_4_ascii_digits, salt="coregauge-pair-v1|<local_ip>|<port>|<pairNonce>", iterations=100000, dklen=32)`
+    encoded as 64 lowercase hex characters. Both client and host normalize
+    `<local_ip>` by stripping any brackets, `%zone` suffix, and `::ffff:`
+    IPv4-mapped IPv6 prefix, and lowercasing IPv6 literals. The host reads its
+    own `(local_ip, port)` from the accepted socket (`getsockname()`), while
+    clients resolve hostnames to a concrete LAN IP first and connect to that IP.
+    - Canonical test vector: `pin="0482"`, `ip="192.168.1.50"`, `port=8770`,
+      `nonce="0123456789abcdef0123456789abcdef"`, `iterations=100000` →
+      `proof="5370e76677509f3df70396271b01189999a9fee18c0e10dd6ea07748a04115b0"`.
+  - `nonce` (required string, `^[0-9a-f]{32}$`): the `pairNonce` returned by
+    `GET /pair/discover` for the active pairing session.
   - `label` (optional string; explicit JSON `null` is treated as omitted):
     control characters (`< 0x20` and `0x7F..0x9F`) are stripped, whitespace is
     trimmed, and the string is clamped to 64 characters; omitted or empty falls
     back to `"Paired Device"`. Any non-string value other than `null` is
     rejected with `400`.
-- **Check order** (steps 4–6 run atomically under the pairing session lock):
+- **Check order** (state transitions run atomically under the pairing session lock):
   1. Framing + JSON object checks (`400`/`413`/`408`).
   2. Relay guard (`X-CoreGauge-Via-Relay`) → `403 {"ok": false, "error": "pairing is LAN-only"}`.
-  3. Input validation (bad `code` format or non-string `label`) →
-     `400 {"ok": false, "error": "invalid pairing code format"}` (burns NO
+  3. Bare plaintext `"code"` rejection: if `"code"` is present in the JSON
+     object, return `400 {"ok": false, "error": "host-bound pairing proof required"}`
+     (burns NO attempt and leaks no session/cooldown state).
+  4. Input validation (bad `proof` or `nonce` format, or non-string `label`) →
+     `400 {"ok": false, "error": "invalid pairing proof format"}` (burns NO
      attempt and leaks no session/cooldown state).
-  4. Cooldown check (`monotonic_now < cooldownUntil`) →
+  5. Cooldown check (`monotonic_now < cooldownUntil`) →
      `429 {"ok": false, "error": "too many attempts", "retryAfter": <ceil remaining seconds, 1..60>}`.
-  5. Active session check (no active PIN or `monotonic_now >= expiresAt`) →
+  6. Active session check (no active PIN or `monotonic_now >= expiresAt`) →
      clear session and return `403 {"ok": false, "error": "pairing not active"}`.
-  6. Constant-time 4-byte ASCII comparison (`hmac.compare_digest`) against the
-     active PIN:
-     - **Wrong PIN (attempts 1–4)**: increment `failedAttempts`, return
+  7. Nonce match check (constant-time `hmac.compare_digest` against active
+     `pairNonce`): mismatch returns `403 {"ok": false, "error": "pairing session changed"}`
+     without burning an attempt or clearing the session.
+  8. Constant-time 64-byte ASCII comparison (`hmac.compare_digest`) of `proof`
+     against the expected PBKDF2-HMAC-SHA256 digest derived from the active PIN,
+     active `pairNonce`, and accepted socket's normalized `(local_ip, port)`:
+     - **Wrong proof (attempts 1–4)**: increment `failedAttempts`, return
        `401 {"ok": false, "error": "invalid pairing code", "remainingAttempts": <5 - failedAttempts>}`
        (`4`, `3`, `2`, `1` — never `0`).
-     - **Wrong PIN (5th attempt)**: clear the PIN, start a 60 s cooldown
-       (`cooldownUntil = monotonic_now + 60`), audit-log
-       `AUDIT PAIR LOCKOUT from <ip> cooldown=60s` (never the PIN or guessed
-       code), and return `429 {"ok": false, "error": "too many attempts", "retryAfter": 60}`.
-     - **Match**: consume the PIN immediately (one-shot; any subsequent
-       redemption gets `403`), mint a 64-lowercase-hex CSPRNG token (32 random
-       bytes) and a lowercase UUIDv4 `clientId`, persist the SHA-256 hash in
-       `paired_devices.json`, best-effort mint a relay `deviceToken` inline when
-       `relayEnabled` is true and the agent is registered (~3 s timeout,
-       non-fatal on failure), audit-log
+     - **Wrong proof (5th attempt)**: clear the PIN and `pairNonce`, start a
+       60 s cooldown (`cooldownUntil = monotonic_now + 60`), audit-log
+       `AUDIT PAIR LOCKOUT from <ip> cooldown=60s` (never the PIN or proof),
+       and return `429 {"ok": false, "error": "too many attempts", "retryAfter": 60}`.
+     - **Match**: consume the PIN and `pairNonce` immediately (one-shot; any
+       subsequent redemption gets `403`), mint a 64-lowercase-hex CSPRNG token
+       (32 random bytes) and a lowercase UUIDv4 `clientId`, persist the SHA-256
+       hash in `paired_devices.json`, best-effort mint a relay `deviceToken`
+       inline when `relayEnabled` is true and the agent is registered (~3 s
+       timeout, non-fatal on failure; when minted, record `deviceTokenId` in
+       `relayDeviceTokenIds` on the device entry), audit-log
        `AUDIT PAIR ok: clientId=<id> label=<label> from <ip>` (never logging
-       the PIN, token, or `deviceToken`), and return `200`:
+       the PIN, proof, token, or `deviceToken`), and return `200`:
        ```json
        {
          "ok": true,
@@ -632,19 +670,21 @@ Redeems the active 4-digit PIN for a newly minted per-device scoped token.
 
 ### Rate-limit rules
 
-- Validly formatted wrong PINs count toward a 5-attempt budget for the active
-  session: attempts 1–4 answer `401` with `remainingAttempts` `4`, `3`, `2`, `1`.
-- The 5th wrong attempt clears the active PIN immediately and starts a 60 s
-  lockout cooldown (`429` with `retryAfter: 60`).
-- During cooldown, `GET /pair/discover` reports `pairing: false, expiresIn: 0`,
-  and validly formatted `POST /pair` calls answer `429` with `retryAfter`
-  (preceding the `403` inactive check).
+- Validly formatted wrong proofs with a matching active `nonce` count toward a
+  5-attempt budget for the active session: attempts 1–4 answer `401` with
+  `remainingAttempts` `4`, `3`, `2`, `1`.
+- The 5th wrong attempt clears the active PIN and `pairNonce` immediately and
+  starts a 60 s lockout cooldown (`429` with `retryAfter: 60`).
+- During cooldown, `GET /pair/discover` reports `pairing: false, expiresIn: 0`
+  (omitting `pairNonce`), and validly formatted `POST /pair` calls answer `429`
+  with `retryAfter` (preceding the `403` inactive check).
 - After cooldown expires, the PIN remains cleared (`403 "pairing not active"`)
   until a new session is started.
-- Malformed requests (bad `code` shape, non-string `label`, bad JSON) return
-  `400` and never burn an attempt.
-- Calling loopback `POST /pair/start` replaces the PIN and resets both
-  `failedAttempts` and any active cooldown.
+- Malformed requests (bare `"code"`, bad `proof`/`nonce` shape, non-string
+  `label`, bad JSON) return `400` and never burn an attempt; stale/mismatched
+  `nonce` returns `403 "pairing session changed"` and never burns an attempt.
+- Calling loopback `POST /pair/start` replaces the PIN and `pairNonce` and
+  resets both `failedAttempts` and any active cooldown.
 
 ### Scoped tokens (`paired_devices.json`)
 
@@ -653,7 +693,9 @@ Redeems the active 4-digit PIN for a newly minted per-device scoped token.
   `0600`, git-ignored, written atomically via a `0600` temp file + `fsync` +
   `os.replace`.
 - **Hash-only schema**: plaintext tokens are NEVER stored on disk — only the
-  lowercase hex `SHA-256` digest of the UTF-8 token string:
+  lowercase hex `SHA-256` digest of the UTF-8 token string (plus optional
+  `relayDeviceTokenIds` list of positive integers recorded when relay device
+  tokens are minted for that device):
   ```json
   {
     "version": 1,
@@ -664,7 +706,8 @@ Redeems the active 4-digit PIN for a newly minted per-device scoped token.
         "tokenSha256": "<64 lowercase hex>",
         "createdAt": "2026-12-31T20:00:00Z",
         "lastUsedAt": "2026-12-31T20:05:00Z",
-        "ip": "192.168.1.45"
+        "ip": "192.168.1.45",
+        "relayDeviceTokenIds": [7]
       }
     ]
   }

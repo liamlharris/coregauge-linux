@@ -45,9 +45,16 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _PIN4_RE = re.compile(r"^[0-9]{4}$")
 _RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_OTHER_NONCE = "fedcba9876543210fedcba9876543210"
+
+
+def make_proof(pin, ip, port, nonce):
+    salt = f"coregauge-pair-v1|{ip}|{port}|{nonce}".encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, 100000, dklen=32).hex()
 
 PASS = 0
 FAIL = 0
@@ -255,17 +262,20 @@ def run_main_instance():
               (st, d))
         pin1 = d["code"]
 
-        # Discover while active: pairing=True, 1<=expiresIn<=120, no code field
+        # Discover while active: pairing=True, 1<=expiresIn<=120, pairNonce set, no code field
         st, disc = req_json("GET", "/pair/discover")
-        check("discover while active -> pairing=True, 1<=expiresIn<=120, no code key",
+        check("discover while active -> pairing=True, 1<=expiresIn<=120, pairNonce set, no code key",
               st == 200 and isinstance(disc, dict)
-              and set(disc.keys()) == {"ok", "version", "pcName", "agentId", "pairing", "expiresIn"}
+              and set(disc.keys()) == {"ok", "version", "pcName", "agentId", "pairing", "expiresIn", "pairNonce"}
               and "code" not in disc
               and disc["ok"] is True
               and disc["pairing"] is True
               and isinstance(disc["expiresIn"], int)
-              and 1 <= disc["expiresIn"] <= 120,
+              and 1 <= disc["expiresIn"] <= 120
+              and _HEX32_RE.fullmatch(str(disc["pairNonce"])) is not None,
               (st, disc))
+        nonce1 = disc["pairNonce"]
+        proof1 = make_proof(pin1, "127.0.0.1", PORT, nonce1)
 
         # ------------------------------------------------------------------
         # 3. Relay-via 403 on all three paths (must NOT burn PIN or auth)
@@ -276,14 +286,14 @@ def run_main_instance():
         check("GET /pair/discover with X-CoreGauge-Via-Relay -> 403",
               st == 403 and d == relay_err, (st, d))
 
-        st, d = req_json("POST", "/pair", {"code": pin1, "label": "RelayPhone"},
+        st, d = req_json("POST", "/pair", {"proof": proof1, "nonce": nonce1, "label": "RelayPhone"},
                          headers={"X-CoreGauge-Via-Relay": "1"})
-        check("POST /pair with X-CoreGauge-Via-Relay + valid PIN -> 403",
+        check("POST /pair with X-CoreGauge-Via-Relay + valid proof -> 403",
               st == 403 and d == relay_err, (st, d))
 
         st, d = req_json("POST", "/pair", {"code": "bad-format"},
                          headers={"X-CoreGauge-Via-Relay": "1"})
-        check("POST /pair with X-CoreGauge-Via-Relay + bad format -> 403 (relay before format)",
+        check("POST /pair with X-CoreGauge-Via-Relay + plaintext code -> 403 (relay before format)",
               st == 403 and d == relay_err, (st, d))
 
         st, d = req_json("POST", "/pair/start", {},
@@ -312,12 +322,22 @@ def run_main_instance():
         #    0600 file mode, hash-only storage, one-shot reuse fails
         # ------------------------------------------------------------------
         print("--- 4. Happy path, /snapshot auth, file mode 0600, one-shot reuse ---")
-        formatted_pin1 = f" {pin1[:2]}-{pin1[2:]} "
+        # Bare plaintext code and stale nonce rejected without burning PIN/attempts
+        st_pl, d_pl = req_json("POST", "/pair", {"code": pin1})
+        check("POST /pair bare plaintext code -> 400 host-bound pairing proof required",
+              st_pl == 400 and d_pl == {"ok": False, "error": "host-bound pairing proof required"},
+              (st_pl, d_pl))
+        st_sn, d_sn = req_json("POST", "/pair", {"proof": proof1, "nonce": _OTHER_NONCE})
+        check("POST /pair stale nonce -> 403 pairing session changed",
+              st_sn == 403 and d_sn == {"ok": False, "error": "pairing session changed"},
+              (st_sn, d_sn))
+
         st, pr = req_json("POST", "/pair", {
-            "code": formatted_pin1,
+            "proof": proof1,
+            "nonce": nonce1,
             "label": "  Liam's Phone\x07\n ",
         })
-        check("POST /pair happy path (PIN not burned by relay 403, whitespace/hyphen normalized) -> 200",
+        check("POST /pair happy path (host-bound proof, PIN not burned by relay/plaintext/stale checks) -> 200",
               st == 200 and isinstance(pr, dict)
               and set(pr.keys()) == {"ok", "version", "token", "clientId", "pcName", "agentId"}
               and pr["ok"] is True
@@ -332,14 +352,15 @@ def run_main_instance():
         minted_tokens.append(scoped_tok)
         check("minted token differs from master token", scoped_tok != MASTER_TOKEN)
 
-        # One-shot reuse must fail and discover must now report inactive
+        # One-shot reuse must fail and discover must now report inactive (no pairNonce)
         st, disc_after = req_json("GET", "/pair/discover")
-        check("discover after redemption -> pairing=False, expiresIn=0",
-              st == 200 and disc_after["pairing"] is False and disc_after["expiresIn"] == 0,
+        check("discover after redemption -> pairing=False, expiresIn=0, no pairNonce",
+              st == 200 and disc_after["pairing"] is False and disc_after["expiresIn"] == 0
+              and "pairNonce" not in disc_after,
               (st, disc_after))
 
-        st, reuse = req_json("POST", "/pair", {"code": pin1})
-        check("one-shot reuse of consumed PIN -> 403 pairing not active",
+        st, reuse = req_json("POST", "/pair", {"proof": proof1, "nonce": nonce1})
+        check("one-shot reuse of consumed proof -> 403 pairing not active",
               st == 403 and reuse == {"ok": False, "error": "pairing not active"},
               (st, reuse))
 
@@ -393,8 +414,14 @@ def run_main_instance():
               (cli_proc.returncode, cli_proc.stdout, cli_proc.stderr))
         if m_pin:
             cli_pin = m_pin.group(1)
-            st, pr_cli = req_json("POST", "/pair", {"code": cli_pin, "label": None})
-            check("PIN printed by --pair CLI redeems via POST /pair (null label -> default)",
+            _, disc_cli = req_json("GET", "/pair/discover")
+            n_cli = disc_cli["pairNonce"]
+            st, pr_cli = req_json("POST", "/pair", {
+                "proof": make_proof(cli_pin, "127.0.0.1", PORT, n_cli),
+                "nonce": n_cli,
+                "label": None,
+            })
+            check("PIN printed by --pair CLI redeems via POST /pair proof (null label -> default)",
                   st == 200 and pr_cli.get("ok") is True and _HEX64_RE.fullmatch(pr_cli.get("token", "")) is not None,
                   (st, pr_cli))
             if st == 200:
@@ -403,36 +430,51 @@ def run_main_instance():
                 check("token from --pair CLI redemption opens /snapshot", st_s2 == 200, st_s2)
 
         # ------------------------------------------------------------------
-        # 6. Wrong-code 401 remainingAttempts, 5th -> 429 retryAfter, cooldown
+        # 6. Wrong-proof 401 remainingAttempts, 5th -> 429 retryAfter, cooldown
         # ------------------------------------------------------------------
         print("--- 6. Rate limiting: 4x 401 remainingAttempts, 5th 429 retryAfter, cooldown ---")
         st, s_rl = req_json("POST", "/pair/start", {}, headers={"X-Pulse-Token": MASTER_TOKEN})
         check("start session for rate-limit test -> 200", st == 200, (st, s_rl))
         pin_rl = s_rl["code"]
-        bad_pin = wrong_pin_for(pin_rl)
+        _, disc_rl = req_json("GET", "/pair/discover")
+        nonce_rl = disc_rl["pairNonce"]
+        good_rl_proof = make_proof(pin_rl, "127.0.0.1", PORT, nonce_rl)
+        forwarded_rl_proof = make_proof(pin_rl, "192.168.1.99", PORT, nonce_rl)
+        bad_proof = make_proof(wrong_pin_for(pin_rl), "127.0.0.1", PORT, nonce_rl)
 
-        # Malformed codes & bad label types must return 400 and burn ZERO attempts
+        # Plaintext code must return 400 "host-bound pairing proof required" and burn ZERO attempts
+        st_pc, d_pc = req_json("POST", "/pair", {"code": pin_rl})
+        check("bad /pair payload (plaintext code) -> 400 host-bound pairing proof required",
+              st_pc == 400 and d_pc == {"ok": False, "error": "host-bound pairing proof required"},
+              (st_pc, d_pc))
+
+        # Malformed proofs/nonces & bad label types must return 400 and burn ZERO attempts
         for desc, bad_body in (
-            ("missing code", {}),
-            ("null code", {"code": None}),
-            ("int code", {"code": 1234}),
-            ("short code", {"code": "123"}),
-            ("long code", {"code": "12345"}),
-            ("alpha code", {"code": "12a4"}),
-            ("non-ASCII digits", {"code": "\u0661\u0662\u0663\u0664"}),
-            ("int label", {"code": bad_pin, "label": 123}),
-            ("list label", {"code": bad_pin, "label": ["a"]}),
-            ("dict label", {"code": bad_pin, "label": {"a": 1}}),
-            ("bool label", {"code": bad_pin, "label": True}),
+            ("missing proof/nonce", {}),
+            ("null proof", {"proof": None, "nonce": nonce_rl}),
+            ("short proof", {"proof": "abc", "nonce": nonce_rl}),
+            ("uppercase proof", {"proof": "A" * 64, "nonce": nonce_rl}),
+            ("bad nonce", {"proof": bad_proof, "nonce": "short"}),
+            ("int label", {"proof": bad_proof, "nonce": nonce_rl, "label": 123}),
+            ("list label", {"proof": bad_proof, "nonce": nonce_rl, "label": ["a"]}),
+            ("dict label", {"proof": bad_proof, "nonce": nonce_rl, "label": {"a": 1}}),
+            ("bool label", {"proof": bad_proof, "nonce": nonce_rl, "label": True}),
         ):
             st_b, d_b = req_json("POST", "/pair", bad_body)
-            check(f"bad /pair payload ({desc}) -> 400 invalid pairing code format",
-                  st_b == 400 and d_b == {"ok": False, "error": "invalid pairing code format"},
+            check(f"bad /pair payload ({desc}) -> 400 invalid pairing proof format",
+                  st_b == 400 and d_b == {"ok": False, "error": "invalid pairing proof format"},
                   (st_b, d_b))
 
-        # 4 wrong tries -> 401 with remainingAttempts 4, 3, 2, 1
+        # Stale nonce burns ZERO attempts
+        st_st, d_st = req_json("POST", "/pair", {"proof": good_rl_proof, "nonce": _OTHER_NONCE})
+        check("stale nonce -> 403 pairing session changed (burns 0)",
+              st_st == 403 and d_st == {"ok": False, "error": "pairing session changed"},
+              (st_st, d_st))
+
+        # 4 wrong tries (attempt 1 is a forwarded proof bound to a rogue IP) -> 401 remainingAttempts 4..1
         for attempt, expected_rem in enumerate((4, 3, 2, 1), start=1):
-            st_w, d_w = req_json("POST", "/pair", {"code": bad_pin})
+            p_try = forwarded_rl_proof if attempt == 1 else bad_proof
+            st_w, d_w = req_json("POST", "/pair", {"proof": p_try, "nonce": nonce_rl})
             check(f"wrong attempt {attempt} -> 401 remainingAttempts={expected_rem}",
                   st_w == 401 and d_w == {
                       "ok": False,
@@ -445,8 +487,8 @@ def run_main_instance():
         check("discover still active after 4 wrong tries",
               st_d4 == 200 and d4["pairing"] is True and d4["expiresIn"] >= 1, (st_d4, d4))
 
-        # 5th wrong try -> 429 retryAfter 60 & clears PIN
-        st_5, d_5 = req_json("POST", "/pair", {"code": bad_pin})
+        # 5th wrong try -> 429 retryAfter 60 & clears PIN + pairNonce
+        st_5, d_5 = req_json("POST", "/pair", {"proof": bad_proof, "nonce": nonce_rl})
         check("5th wrong attempt -> 429 retryAfter=60",
               st_5 == 429 and d_5 == {
                   "ok": False,
@@ -455,13 +497,14 @@ def run_main_instance():
               },
               (st_5, d_5))
 
-        # During cooldown: discover is inactive; valid old PIN -> 429; bad format -> 400
+        # During cooldown: discover is inactive (no pairNonce); valid old proof -> 429; bad format -> 400
         st_dc, dc = req_json("GET", "/pair/discover")
-        check("discover during cooldown -> pairing=False, expiresIn=0",
-              st_dc == 200 and dc["pairing"] is False and dc["expiresIn"] == 0, (st_dc, dc))
+        check("discover during cooldown -> pairing=False, expiresIn=0, no pairNonce",
+              st_dc == 200 and dc["pairing"] is False and dc["expiresIn"] == 0
+              and "pairNonce" not in dc, (st_dc, dc))
 
-        st_cd, d_cd = req_json("POST", "/pair", {"code": pin_rl})
-        check("POST /pair with old valid PIN during cooldown -> 429 retryAfter in 1..60",
+        st_cd, d_cd = req_json("POST", "/pair", {"proof": good_rl_proof, "nonce": nonce_rl})
+        check("POST /pair with old valid proof during cooldown -> 429 retryAfter in 1..60",
               st_cd == 429 and isinstance(d_cd, dict)
               and set(d_cd.keys()) == {"ok", "error", "retryAfter"}
               and d_cd["ok"] is False
@@ -470,16 +513,22 @@ def run_main_instance():
               and 1 <= d_cd["retryAfter"] <= 60,
               (st_cd, d_cd))
 
-        st_bf, d_bf = req_json("POST", "/pair", {"code": "bad"})
-        check("POST /pair with bad code during cooldown -> 400 (format before cooldown)",
-              st_bf == 400 and d_bf == {"ok": False, "error": "invalid pairing code format"},
+        st_bf, d_bf = req_json("POST", "/pair", {"proof": "bad", "nonce": nonce_rl})
+        check("POST /pair with bad proof during cooldown -> 400 (format before cooldown)",
+              st_bf == 400 and d_bf == {"ok": False, "error": "invalid pairing proof format"},
               (st_bf, d_bf))
 
-        # /pair/start during cooldown clears cooldown and starts a fresh PIN
+        # /pair/start during cooldown clears cooldown and starts a fresh PIN + nonce
         st_rs, d_rs = req_json("POST", "/pair/start", {}, headers={"X-Pulse-Token": MASTER_TOKEN})
         check("POST /pair/start resets cooldown -> 200",
               st_rs == 200 and _PIN4_RE.fullmatch(str(d_rs.get("code"))) is not None, (st_rs, d_rs))
-        st_ok2, d_ok2 = req_json("POST", "/pair", {"code": d_rs["code"], "label": "ResetCheck"})
+        _, disc_rs = req_json("GET", "/pair/discover")
+        n_rs = disc_rs["pairNonce"]
+        st_ok2, d_ok2 = req_json("POST", "/pair", {
+            "proof": make_proof(d_rs["code"], "127.0.0.1", PORT, n_rs),
+            "nonce": n_rs,
+            "label": "ResetCheck",
+        })
         check("POST /pair succeeds immediately after /pair/start resets cooldown",
               st_ok2 == 200 and d_ok2.get("ok") is True, (st_ok2, d_ok2))
         if st_ok2 == 200:
@@ -609,19 +658,23 @@ def run_fast_ttl_and_cooldown_instance():
         pin_exp = s_exp["code"]
 
         st, d_live = req_json("GET", "/pair/discover", port=PORT_FAST)
-        check("discover immediately active (expiresIn in 1..2)",
-              st == 200 and d_live["pairing"] is True and 1 <= d_live["expiresIn"] <= 2,
+        check("discover immediately active (expiresIn in 1..2, pairNonce set)",
+              st == 200 and d_live["pairing"] is True and 1 <= d_live["expiresIn"] <= 2
+              and _HEX32_RE.fullmatch(str(d_live.get("pairNonce", ""))) is not None,
               (st, d_live))
+        n_exp = d_live["pairNonce"]
+        p_exp = make_proof(pin_exp, "127.0.0.1", PORT_FAST, n_exp)
 
         time.sleep(1.4)
 
         st, d_dead = req_json("GET", "/pair/discover", port=PORT_FAST)
-        check("discover after 1.2s TTL expiry -> pairing=False, expiresIn=0",
-              st == 200 and d_dead["pairing"] is False and d_dead["expiresIn"] == 0,
+        check("discover after 1.2s TTL expiry -> pairing=False, expiresIn=0, no pairNonce",
+              st == 200 and d_dead["pairing"] is False and d_dead["expiresIn"] == 0
+              and "pairNonce" not in d_dead,
               (st, d_dead))
 
-        st, r_dead = req_json("POST", "/pair", {"code": pin_exp}, port=PORT_FAST)
-        check("POST /pair with expired PIN -> 403 pairing not active",
+        st, r_dead = req_json("POST", "/pair", {"proof": p_exp, "nonce": n_exp}, port=PORT_FAST)
+        check("POST /pair with expired proof -> 403 pairing not active",
               st == 403 and r_dead == {"ok": False, "error": "pairing not active"},
               (st, r_dead))
 
@@ -631,14 +684,17 @@ def run_fast_ttl_and_cooldown_instance():
                             port=PORT_FAST, headers={"X-Pulse-Token": MASTER_TOKEN})
         check("fast-cooldown /pair/start -> 200", st == 200, (st, s_cd))
         pin_cd = s_cd["code"]
-        bad_cd = wrong_pin_for(pin_cd)
+        _, d_cd0 = req_json("GET", "/pair/discover", port=PORT_FAST)
+        n_cd = d_cd0["pairNonce"]
+        good_cd_p = make_proof(pin_cd, "127.0.0.1", PORT_FAST, n_cd)
+        bad_cd_p = make_proof(wrong_pin_for(pin_cd), "127.0.0.1", PORT_FAST, n_cd)
 
         for rem in (4, 3, 2, 1):
-            st_w, d_w = req_json("POST", "/pair", {"code": bad_cd}, port=PORT_FAST)
+            st_w, d_w = req_json("POST", "/pair", {"proof": bad_cd_p, "nonce": n_cd}, port=PORT_FAST)
             check(f"fast-cooldown wrong attempt -> 401 remainingAttempts={rem}",
                   st_w == 401 and d_w.get("remainingAttempts") == rem, (st_w, d_w))
 
-        st_5, d_5 = req_json("POST", "/pair", {"code": bad_cd}, port=PORT_FAST)
+        st_5, d_5 = req_json("POST", "/pair", {"proof": bad_cd_p, "nonce": n_cd}, port=PORT_FAST)
         check("fast-cooldown 5th wrong attempt -> 429 retryAfter=2",
               st_5 == 429 and d_5 == {
                   "ok": False,
@@ -647,20 +703,21 @@ def run_fast_ttl_and_cooldown_instance():
               },
               (st_5, d_5))
 
-        st_mid, d_mid = req_json("POST", "/pair", {"code": pin_cd}, port=PORT_FAST)
+        st_mid, d_mid = req_json("POST", "/pair", {"proof": good_cd_p, "nonce": n_cd}, port=PORT_FAST)
         check("during fast cooldown -> 429 too many attempts",
               st_mid == 429 and d_mid.get("error") == "too many attempts", (st_mid, d_mid))
 
         time.sleep(1.7)
 
-        st_post, d_post = req_json("POST", "/pair", {"code": pin_cd}, port=PORT_FAST)
+        st_post, d_post = req_json("POST", "/pair", {"proof": good_cd_p, "nonce": n_cd}, port=PORT_FAST)
         check("after fast cooldown expires, PIN stays cleared -> 403 pairing not active",
               st_post == 403 and d_post == {"ok": False, "error": "pairing not active"},
               (st_post, d_post))
 
         st_dpost, d_dpost = req_json("GET", "/pair/discover", port=PORT_FAST)
-        check("discover after cooldown expiry -> pairing=False, expiresIn=0",
-              st_dpost == 200 and d_dpost["pairing"] is False and d_dpost["expiresIn"] == 0,
+        check("discover after cooldown expiry -> pairing=False, expiresIn=0, no pairNonce",
+              st_dpost == 200 and d_dpost["pairing"] is False and d_dpost["expiresIn"] == 0
+              and "pairNonce" not in d_dpost,
               (st_dpost, d_dpost))
     finally:
         stderr = testkit.stop_agent(tmp, proc)

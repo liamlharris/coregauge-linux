@@ -91,6 +91,25 @@ def main():
         check("a link needs the token", req("POST", "/view-link", {})[0] == 401)
         check("still no key file", not os.path.exists(key_file))
 
+        print("revoking a paired device without view_key.json does not create it")
+        code_ps, _, raw_ps = req("POST", "/pair/start", {}, X_Pulse_Token=TOKEN)
+        pin_no_vk = json.loads(raw_ps)["code"]
+        code_pd, _, raw_pd = req("GET", "/pair/discover")
+        nonce_no_vk = json.loads(raw_pd)["pairNonce"]
+        proof_no_vk = hashlib.pbkdf2_hmac(
+            "sha256", pin_no_vk.encode("ascii"),
+            f"coregauge-pair-v1|127.0.0.1|{PORT}|{nonce_no_vk}".encode("utf-8"),
+            100000, dklen=32,
+        ).hex()
+        code_pr, _, raw_pr = req("POST", "/pair", {"proof": proof_no_vk, "nonce": nonce_no_vk, "label": "NoVK"})
+        cid_no_vk = json.loads(raw_pr)["clientId"]
+        code_rv0, _, raw_rv0 = req("POST", "/pair/revoke", {"id": cid_no_vk}, X_Pulse_Token=TOKEN)
+        rv0 = json.loads(raw_rv0)
+        check("revoke without view_key.json -> 200 viewLinkInvalidated=False and no file created",
+              code_ps == 200 and code_pd == 200 and code_pr == 200 and code_rv0 == 200
+              and rv0.get("viewLinkInvalidated") is False and not os.path.exists(key_file),
+              (code_rv0, rv0))
+
         code, j = new_link()
         key = j.get("key", "")
         check("the token gets a key", code == 200 and re.fullmatch(r"[A-Za-z0-9_-]{22}", key), (code, len(key)))
@@ -155,11 +174,40 @@ def main():
         check("a damaged file opens nothing", req("GET", "/snapshot", X_CoreGauge_View_Key=key2)[0] == 401)
         check("and a new link repairs it", new_link()[0] == 200)
 
+        print("revoking a paired device rotates existing view_key.json")
+        _, j_before_rev = new_link()
+        key_before_rev = j_before_rev["key"]
+        check("view key works before pair revoke",
+              req("GET", "/snapshot", X_CoreGauge_View_Key=key_before_rev)[0] == 200)
+        _, _, raw_ps2 = req("POST", "/pair/start", {}, X_Pulse_Token=TOKEN)
+        pin_vk = json.loads(raw_ps2)["code"]
+        _, _, raw_pd2 = req("GET", "/pair/discover")
+        nonce_vk = json.loads(raw_pd2)["pairNonce"]
+        proof_vk = hashlib.pbkdf2_hmac(
+            "sha256", pin_vk.encode("ascii"),
+            f"coregauge-pair-v1|127.0.0.1|{PORT}|{nonce_vk}".encode("utf-8"),
+            100000, dklen=32,
+        ).hex()
+        _, _, raw_pr2 = req("POST", "/pair", {"proof": proof_vk, "nonce": nonce_vk, "label": "HasVK"})
+        cid_vk = json.loads(raw_pr2)["clientId"]
+        code_rv1, _, raw_rv1 = req("POST", "/pair/revoke", {"id": cid_vk}, X_Pulse_Token=TOKEN)
+        rv1 = json.loads(raw_rv1)
+        check("revoke with view_key.json -> 200 viewLinkInvalidated=True",
+              code_rv1 == 200 and rv1.get("ok") is True and rv1.get("viewLinkInvalidated") is True,
+              (code_rv1, rv1))
+        check("old view key stops working immediately after pair revoke",
+              req("GET", "/snapshot", X_CoreGauge_View_Key=key_before_rev)[0] == 401)
+        _, j_after_rev = new_link()
+        check("rotated view key differs and works",
+              j_after_rev["key"] != key_before_rev
+              and req("GET", "/snapshot", X_CoreGauge_View_Key=j_after_rev["key"])[0] == 200)
+
         with open(log_file, encoding="utf-8") as f:
             log = f.read()
         check("links are in the audit log", "AUDIT VIEW-LINK shown from 127.0.0.1" in log
               and "AUDIT VIEW-LINK renewed from 127.0.0.1" in log)
-        check("no key and no token in the log", not any(k in log for k in (key, key2, TOKEN) if k))
+        check("no key and no token in the log",
+              not any(k in log for k in (key, key2, key_before_rev, j_after_rev["key"], TOKEN) if k))
         check("no line for browsers' icon requests", "favicon" not in log)
     finally:
         testkit.stop_agent(tmp, proc)

@@ -26,6 +26,7 @@ import glob
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -3069,7 +3070,29 @@ def sampler_watchdog(is_alive, restart, sleep=time.sleep, interval=15.0,
 
 PAIRED_DEVICES_PATH = os.path.join(HERE, "paired_devices.json")  # 0600, git-ignored
 PAIRED_DEVICES_FLUSH_INTERVAL = 60.0  # seconds between lastUsedAt disk flushes
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _parse_relay_token_ids(raw, strict: bool = False):
+    """Validate and deduplicate optional relayDeviceTokenIds ([positive int])."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        if strict:
+            raise ValueError("relayDeviceTokenIds must be a list")
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if type(item) is not int or item <= 0:
+            if strict:
+                raise ValueError("relayDeviceTokenIds entries must be positive ints")
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 class PairedDevices:
@@ -3077,7 +3100,8 @@ class PairedDevices:
 
     Schema:
       {"version": 1, "devices": [{"id", "label", "tokenSha256",
-                                  "createdAt", "lastUsedAt", "ip"}]}
+                                  "createdAt", "lastUsedAt", "ip",
+                                  "relayDeviceTokenIds"?: [int, ...]}]}
 
     Security & persistence rules:
     - Never stores plaintext tokens — only SHA-256 of the UTF-8 64-hex token.
@@ -3160,14 +3184,26 @@ class PairedDevices:
                 self._unreadable = True
                 log("paired_devices.json unreadable (invalid device fields); file left intact")
                 return
-            loaded.append({
+            try:
+                relay_ids = _parse_relay_token_ids(
+                    item.get("relayDeviceTokenIds"), strict=True
+                )
+            except ValueError:
+                self._devices = []
+                self._unreadable = True
+                log("paired_devices.json unreadable (invalid relayDeviceTokenIds); file left intact")
+                return
+            rec = {
                 "id": dev_id,
                 "label": label,
                 "tokenSha256": tok_hash,
                 "createdAt": created_at,
                 "lastUsedAt": last_used_at,
                 "ip": ip,
-            })
+            }
+            if relay_ids:
+                rec["relayDeviceTokenIds"] = relay_ids
+            loaded.append(rec)
 
         self._devices = loaded
         self._unreadable = False
@@ -3202,7 +3238,7 @@ class PairedDevices:
             log(f"could not save paired_devices.json ({e})")
             return False
 
-    def add(self, label: str, ip: str = ""):
+    def add(self, label: str, ip: str = "", relay_device_token_ids=None):
         """Mint a new (id, token), persist its SHA-256 hash, and return (id, token)."""
         device_id = str(uuid.uuid4())
         token = secrets.token_hex(32)
@@ -3216,39 +3252,82 @@ class PairedDevices:
             "lastUsedAt": now_iso,
             "ip": str(ip) if ip is not None else "",
         }
+        clean_relay_ids = _parse_relay_token_ids(relay_device_token_ids, strict=False)
+        if clean_relay_ids:
+            entry["relayDeviceTokenIds"] = clean_relay_ids
         with self._lock:
             self._devices.append(entry)
             self._save_locked()
         return device_id, token
 
-    def revoke(self, device_id: str) -> bool:
-        """Remove a paired device by id and persist immediately. Returns True if removed."""
-        if not isinstance(device_id, str) or not device_id:
+    def add_relay_device_token_id(self, device_id: str, token_id: int) -> bool:
+        """Record a relay deviceTokenId on an existing paired device and persist."""
+        if (not isinstance(device_id, str) or not device_id
+                or type(token_id) is not int or token_id <= 0):
             return False
         with self._lock:
-            before = len(self._devices)
-            self._devices = [d for d in self._devices if d["id"] != device_id]
-            if len(self._devices) == before:
-                return False
+            for entry in self._devices:
+                if entry["id"] == device_id:
+                    ids = list(entry.get("relayDeviceTokenIds") or [])
+                    if token_id not in ids:
+                        ids.append(token_id)
+                        entry["relayDeviceTokenIds"] = ids
+                        self._save_locked()
+                    return True
+            return False
+
+    def pop(self, device_id: str):
+        """Remove a paired device by id and persist immediately.
+
+        Returns a defensive copy of the removed device metadata (including
+        relayDeviceTokenIds, never tokenSha256), or None if not found.
+        """
+        if not isinstance(device_id, str) or not device_id:
+            return None
+        with self._lock:
+            removed = None
+            kept = []
+            for d in self._devices:
+                if d["id"] == device_id and removed is None:
+                    removed = d
+                else:
+                    kept.append(d)
+            if removed is None:
+                return None
+            self._devices = kept
             self._save_locked()
-            return True
+            return {
+                "id": removed["id"],
+                "label": removed["label"],
+                "createdAt": removed["createdAt"],
+                "lastUsedAt": removed["lastUsedAt"],
+                "ip": removed["ip"],
+                "relayDeviceTokenIds": list(removed.get("relayDeviceTokenIds") or []),
+            }
+
+    def revoke(self, device_id: str) -> bool:
+        """Remove a paired device by id and persist immediately. Returns True if removed."""
+        return self.pop(device_id) is not None
 
     def list(self) -> list:
         """Return a snapshot list of paired device metadata (never includes hashes/tokens)."""
         with self._lock:
-            return [
-                {
+            out = []
+            for d in self._devices:
+                item = {
                     "id": d["id"],
                     "label": d["label"],
                     "createdAt": d["createdAt"],
                     "lastUsedAt": d["lastUsedAt"],
                     "ip": d["ip"],
                 }
-                for d in self._devices
-            ]
+                if d.get("relayDeviceTokenIds"):
+                    item["relayDeviceTokenIds"] = list(d["relayDeviceTokenIds"])
+                out.append(item)
+            return out
 
-    def match(self, token, ip: str = None) -> bool:
-        """Constant-time token check across all stored entries.
+    def match_id(self, token, ip: str = None):
+        """Constant-time token check across all stored entries; returns device id or None.
 
         Updates lastUsedAt (and ip when provided) in memory on match, flushing
         to disk at most once per flush_interval seconds. Never crashes on
@@ -3260,11 +3339,11 @@ class PairedDevices:
             try:
                 raw = token.encode("utf-8", "surrogateescape")
             except UnicodeEncodeError:
-                return False
+                return None
         else:
-            return False
+            return None
         if not raw:
-            return False
+            return None
 
         candidate = hashlib.sha256(raw).hexdigest().encode("ascii")
         with self._lock:
@@ -3273,7 +3352,7 @@ class PairedDevices:
                 if hmac.compare_digest(candidate, entry["tokenSha256"].encode("ascii")):
                     matched = entry
             if matched is None:
-                return False
+                return None
             matched["lastUsedAt"] = self._now_rfc3339()
             if isinstance(ip, str) and ip:
                 matched["ip"] = ip
@@ -3282,7 +3361,11 @@ class PairedDevices:
             if (self._last_flush is None
                     or (now_mono - self._last_flush) >= self._flush_interval):
                 self._save_locked()
-            return True
+            return matched["id"]
+
+    def match(self, token, ip: str = None) -> bool:
+        """Constant-time token check across all stored entries."""
+        return self.match_id(token, ip=ip) is not None
 
     def flush(self) -> bool:
         """Persist pending lastUsedAt updates if dirty."""
@@ -3314,8 +3397,52 @@ def _env_positive_float(name: str, default: float) -> float:
 PAIRING_LABEL_MAX_LEN = 64
 PAIRING_DEFAULT_LABEL = "Paired Device"
 PAIRING_RELAY_MINT_TIMEOUT = 3.0
+PAIRING_RELAY_REVOKE_TIMEOUT = 5.0
+PAIRING_PROOF_DOMAIN = "coregauge-pair-v1"
+PAIRING_PBKDF2_ITERATIONS = 100000
+PAIRING_PBKDF2_DKLEN = 32
 _PAIR_PATHS = frozenset(("/pair", "/pair/start", "/pair/discover", "/pair/revoke"))
 _PAIR_START_LOOPBACK_IPS = frozenset(("127.0.0.1", "::1", "::ffff:127.0.0.1"))
+
+
+def normalize_pair_ip(ip) -> str:
+    """Normalize an IP literal for host-bound pairing proof derivation.
+
+    Strips brackets, %zone suffixes, ::ffff: IPv4-mapped prefixes, and
+    lowercases IPv6 addresses so client and host derive identical salts.
+    """
+    if not isinstance(ip, str):
+        return ""
+    s = ip.strip()
+    if not s:
+        return ""
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    s = s.lower()
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    try:
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(addr).lower()
+    except ValueError:
+        return s
+
+
+def compute_pairing_proof(pin: str, local_ip: str, port: int, nonce: str) -> str:
+    """Derive the host-bound PBKDF2-HMAC-SHA256 pairing proof (64 lowercase hex)."""
+    norm_ip = normalize_pair_ip(local_ip)
+    salt = f"{PAIRING_PROOF_DOMAIN}|{norm_ip}|{int(port)}|{nonce}".encode("utf-8")
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        pin.encode("ascii"),
+        salt,
+        PAIRING_PBKDF2_ITERATIONS,
+        dklen=PAIRING_PBKDF2_DKLEN,
+    ).hex()
 
 
 def normalize_pairing_code(raw):
@@ -3349,23 +3476,29 @@ class PairingSession:
     """In-memory 120 s one-shot 4-digit LAN PIN pairing session.
 
     Security & state rules:
-    - Generates a uniform CSPRNG 4-digit PIN ("0000"-"9999") via secrets.
-    - Monotonic clock expiry (default 120 s); never exposes the PIN in status().
+    - Generates a uniform CSPRNG 4-digit PIN ("0000"-"9999") and a fresh
+      16-byte CSPRNG pairNonce (32 lowercase hex) via secrets on each start().
+    - Monotonic clock expiry (default 120 s); never exposes the PIN in status();
+      exposes pairNonce in status() ONLY while pairing is active.
     - Thread-safe via an internal lock.
-    - Constant-time 4-byte ASCII comparison via hmac.compare_digest.
-    - Bad code format returns 400 without burning an attempt or checking state.
+    - Verifies host-bound PBKDF2-HMAC-SHA256 proof in constant time via
+      hmac.compare_digest; salt binds local_ip, port, and pairNonce.
+    - Bad proof/nonce format returns 400 without burning an attempt or leaking state.
     - Cooldown (429 + retryAfter) takes precedence over inactive PIN (403).
-    - Wrong tries 1..4 -> 401 with remainingAttempts 4, 3, 2, 1.
-    - 5th wrong try clears the PIN, starts a 60 s cooldown, audit-logs the
-      lockout (never the PIN/code), and returns 429 with retryAfter 60.
-    - Match consumes the PIN immediately (one-shot).
-    - start() replaces any active PIN and resets failedAttempts and cooldown.
+    - Mismatched/stale nonce returns 403 ("pairing session changed") without
+      burning an attempt.
+    - Wrong proof with matching active nonce (tries 1..4) -> 401 with
+      remainingAttempts 4, 3, 2, 1.
+    - 5th wrong try clears the PIN and nonce, starts a 60 s cooldown, audit-logs
+      the lockout (never the PIN/proof), and returns 429 with retryAfter 60.
+    - Match consumes the PIN and nonce immediately (one-shot).
+    - start() replaces any active PIN/nonce and resets failedAttempts and cooldown.
     """
 
     def __init__(self, ttl: float = PAIRING_TTL_SECONDS,
                  max_attempts: int = PAIRING_MAX_ATTEMPTS,
                  cooldown: float = PAIRING_COOLDOWN_SECONDS,
-                 clock=time.monotonic, pin_generator=None):
+                 clock=time.monotonic, pin_generator=None, nonce_generator=None):
         self._ttl = float(ttl)
         if self._ttl <= 0:
             raise ValueError("ttl must be positive")
@@ -3375,8 +3508,10 @@ class PairingSession:
             raise ValueError("cooldown must be positive")
         self._clock = clock
         self._pin_generator = pin_generator
+        self._nonce_generator = nonce_generator
         self._lock = threading.Lock()
         self._code = None
+        self._nonce = None
         self._expires_at = None
         self._failed_attempts = 0
         self._cooldown_until = None
@@ -3389,12 +3524,22 @@ class PairingSession:
             return pin
         return f"{secrets.randbelow(10000):04d}"
 
+    def _generate_nonce(self) -> str:
+        if self._nonce_generator is not None:
+            nonce = self._nonce_generator()
+            if not isinstance(nonce, str) or not _HEX32_RE.fullmatch(nonce):
+                raise ValueError("nonce_generator must return 32 lowercase hex chars")
+            return nonce
+        return secrets.token_hex(16)
+
     def start(self) -> dict:
         """Start or rotate the pairing session; resets attempts and cooldown."""
         with self._lock:
             now = self._clock()
             code = self._generate_pin()
+            nonce = self._generate_nonce()
             self._code = code
+            self._nonce = nonce
             self._expires_at = now + self._ttl
             self._failed_attempts = 0
             self._cooldown_until = None
@@ -3402,35 +3547,80 @@ class PairingSession:
             return {"code": code, "expiresIn": expires_in}
 
     def status(self) -> dict:
-        """Return {"pairing": bool, "expiresIn": int} without exposing PIN."""
+        """Return {"pairing": bool, "expiresIn": int[, "pairNonce": str]} without PIN."""
         with self._lock:
             now = self._clock()
             if self._cooldown_until is not None:
                 if now < self._cooldown_until:
                     return {"pairing": False, "expiresIn": 0}
                 self._cooldown_until = None
-            if self._code is None or self._expires_at is None:
+            if self._code is None or self._nonce is None or self._expires_at is None:
                 return {"pairing": False, "expiresIn": 0}
             remaining = self._expires_at - now
             if remaining <= 0:
                 self._code = None
+                self._nonce = None
                 self._expires_at = None
                 self._failed_attempts = 0
                 return {"pairing": False, "expiresIn": 0}
             max_ttl = max(1, int(math.ceil(self._ttl)))
             expires_in = min(max_ttl, max(1, int(math.ceil(remaining))))
-            return {"pairing": True, "expiresIn": expires_in}
+            return {
+                "pairing": True,
+                "expiresIn": expires_in,
+                "pairNonce": self._nonce,
+            }
 
-    def verify(self, raw_code, client_ip: str = None) -> tuple:
-        """Verify and one-shot consume a pairing code.
+    def verify_proof(self, proof, nonce, local_ip, port, client_ip: str = None) -> tuple:
+        """Verify and one-shot consume a host-bound PBKDF2-HMAC-SHA256 proof.
 
-        Returns (http_status, response_dict). Check order matches the spec:
-        format (400) -> cooldown (429) -> inactive/expired (403) -> compare
+        Returns (http_status, response_dict). Check order:
+        format (400) -> cooldown (429) -> inactive/expired (403) ->
+        nonce mismatch (403, burns no attempt) -> PBKDF2 proof compare
         (200 one-shot / 401 remainingAttempts / 429 lockout + retryAfter).
         """
-        normalized = normalize_pairing_code(raw_code)
-        if normalized is None:
-            return (400, {"ok": False, "error": "invalid pairing code format"})
+        norm_ip = normalize_pair_ip(local_ip)
+        if (not isinstance(proof, str) or not _HEX64_RE.fullmatch(proof)
+                or not isinstance(nonce, str) or not _HEX32_RE.fullmatch(nonce)
+                or not norm_ip
+                or type(port) is not int or port <= 0 or port > 65535):
+            return (400, {"ok": False, "error": "invalid pairing proof format"})
+
+        provided_nonce = nonce.encode("ascii")
+        provided_proof = proof.encode("ascii")
+
+        with self._lock:
+            now = self._clock()
+            if self._cooldown_until is not None:
+                if now < self._cooldown_until:
+                    max_cd = max(1, int(math.ceil(self._cooldown)))
+                    retry_after = min(
+                        max_cd,
+                        max(1, int(math.ceil(self._cooldown_until - now))),
+                    )
+                    return (429, {
+                        "ok": False,
+                        "error": "too many attempts",
+                        "retryAfter": retry_after,
+                    })
+                self._cooldown_until = None
+
+            if (self._code is None or self._nonce is None
+                    or self._expires_at is None or now >= self._expires_at):
+                self._code = None
+                self._nonce = None
+                self._expires_at = None
+                self._failed_attempts = 0
+                return (403, {"ok": False, "error": "pairing not active"})
+
+            active_nonce = self._nonce
+            if not hmac.compare_digest(provided_nonce, active_nonce.encode("ascii")):
+                return (403, {"ok": False, "error": "pairing session changed"})
+            active_pin = self._code
+
+        expected_proof = compute_pairing_proof(
+            active_pin, norm_ip, port, active_nonce
+        ).encode("ascii")
 
         lockout_retry = None
         with self._lock:
@@ -3449,17 +3639,21 @@ class PairingSession:
                     })
                 self._cooldown_until = None
 
-            if (self._code is None or self._expires_at is None
-                    or now >= self._expires_at):
+            if (self._code is None or self._nonce is None
+                    or self._expires_at is None or now >= self._expires_at):
                 self._code = None
+                self._nonce = None
                 self._expires_at = None
                 self._failed_attempts = 0
                 return (403, {"ok": False, "error": "pairing not active"})
 
-            expected_bytes = self._code.encode("ascii")
-            provided_bytes = normalized.encode("ascii")
-            if hmac.compare_digest(provided_bytes, expected_bytes):
+            if (not hmac.compare_digest(provided_nonce, self._nonce.encode("ascii"))
+                    or self._code != active_pin):
+                return (403, {"ok": False, "error": "pairing session changed"})
+
+            if hmac.compare_digest(provided_proof, expected_proof):
                 self._code = None
+                self._nonce = None
                 self._expires_at = None
                 self._failed_attempts = 0
                 return (200, {"ok": True})
@@ -3467,6 +3661,7 @@ class PairingSession:
             self._failed_attempts += 1
             if self._failed_attempts >= self._max_attempts:
                 self._code = None
+                self._nonce = None
                 self._expires_at = None
                 self._failed_attempts = 0
                 self._cooldown_until = now + self._cooldown
@@ -3515,6 +3710,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.client_address[0]
         except Exception:
             return "?"
+
+    def _local_endpoint(self):
+        """Return (normalized_local_ip, local_port) of the accepted socket."""
+        try:
+            sockname = self.connection.getsockname()
+            local_ip = normalize_pair_ip(sockname[0])
+            local_port = int(sockname[1])
+            if local_ip and local_port > 0:
+                return local_ip, local_port
+        except Exception:
+            pass
+        try:
+            addr = self.server.server_address
+            return normalize_pair_ip(addr[0]), int(addr[1])
+        except Exception:
+            return "", 0
 
     def _hdr_all(self, name: str) -> list:
         """Every value of a request header as a list. HTTP/0.9 requests get a
@@ -3583,6 +3794,7 @@ class Handler(BaseHTTPRequestHandler):
         # not crash — so compare utf-8 bytes on both sides. OWS around the
         # field value is not part of it (RFC 9110 §5.5): strip leading and
         # trailing whitespace so a sloppily formatted client still auths.
+        self._auth_device_id = None
         raw_hdr = self.headers.get("X-Pulse-Token")
         if not isinstance(raw_hdr, str):
             raw_hdr = ""
@@ -3602,7 +3814,11 @@ class Handler(BaseHTTPRequestHandler):
         ip = None if self.headers.get(_RELAY_VIA_HDR) else self._client_ip()
         if ip == "?":
             ip = None
-        return paired.match(sent, ip=ip)
+        dev_id = paired.match_id(sent, ip=ip)
+        if dev_id is not None:
+            self._auth_device_id = dev_id
+            return True
+        return False
 
     def _view_authorized(self) -> bool:
         """True for the browser page's key. It only ever opens the two routes
@@ -3729,22 +3945,26 @@ class Handler(BaseHTTPRequestHandler):
     def _pair_discover(self):
         """GET /pair/discover — unauthenticated LAN-only discovery probe.
 
-        Reports whether a pairing session is active and its remaining TTL,
-        never the PIN itself, and intentionally avoids sampler.note_activity()
-        (same idle discipline as /health) so LAN sweeps keep the sampler idle.
+        Reports whether a pairing session is active, its remaining TTL, and
+        (only while active) the per-session pairNonce. Never exposes the PIN
+        and intentionally avoids sampler.note_activity() (same idle discipline
+        as /health) so LAN sweeps keep the sampler idle.
         """
         if self.headers.get(_RELAY_VIA_HDR):
             return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
         session = getattr(self.server, "pairing_session", None)
         st = session.status() if session is not None else {"pairing": False, "expiresIn": 0}
-        return self._send(200, {
+        payload = {
             "ok": True,
             "version": 1,
             "pcName": self._pc_name(),
             "agentId": self._agent_id(),
             "pairing": bool(st["pairing"]),
             "expiresIn": int(st["expiresIn"]),
-        })
+        }
+        if st.get("pairing") and isinstance(st.get("pairNonce"), str):
+            payload["pairNonce"] = st["pairNonce"]
+        return self._send(200, payload)
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
@@ -3897,33 +4117,45 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def _pair(self, body: dict):
-        """POST /pair — unauthenticated LAN-only 4-digit PIN redemption.
+        """POST /pair — unauthenticated LAN-only host-bound proof redemption.
 
         Check order (after framing/JSON-object checks in do_POST):
           1. Relay-via header -> 403 "pairing is LAN-only"
-          2. Code shape & label type -> 400 "invalid pairing code format"
+          2. Bare plaintext "code" -> 400 "host-bound pairing proof required"
              (burns no attempt)
-          3. Cooldown -> 429 "too many attempts" + retryAfter
-          4. Inactive/expired PIN -> 403 "pairing not active"
-          5. Constant-time PIN compare -> 401 remainingAttempts / 429 lockout
-             / 200 one-shot consume, scoped token mint, optional inline relay
-             deviceToken mint (~3 s, non-fatal), audit log (never token/code)
+          3. Proof/nonce shape & label type -> 400 "invalid pairing proof format"
+             (burns no attempt)
+          4. Cooldown -> 429 "too many attempts" + retryAfter
+          5. Inactive/expired PIN -> 403 "pairing not active"
+          6. Nonce mismatch -> 403 "pairing session changed" (burns no attempt)
+          7. Constant-time PBKDF2-HMAC-SHA256 proof compare bound to this socket's
+             (local_ip, local_port, pairNonce) -> 401 remainingAttempts /
+             429 lockout / 200 one-shot consume, scoped token mint, optional
+             inline relay deviceToken mint (~3 s, non-fatal, records
+             deviceTokenId in paired_devices.json), audit log (never token/PIN)
         """
         if self.headers.get(_RELAY_VIA_HDR):
             return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
+        if "code" in body:
+            return self._send(400, {"ok": False, "error": "host-bound pairing proof required"})
         label = normalize_pairing_label(body.get("label"))
         if label is None:
-            return self._send(400, {"ok": False, "error": "invalid pairing code format"})
+            return self._send(400, {"ok": False, "error": "invalid pairing proof format"})
 
         ip = self._client_ip()
-        raw_code = body.get("code")
+        local_ip, local_port = self._local_endpoint()
+        proof = body.get("proof")
+        nonce = body.get("nonce")
         session = getattr(self.server, "pairing_session", None)
         if session is None:
-            if normalize_pairing_code(raw_code) is None:
-                return self._send(400, {"ok": False, "error": "invalid pairing code format"})
+            if (not isinstance(proof, str) or not _HEX64_RE.fullmatch(proof)
+                    or not isinstance(nonce, str) or not _HEX32_RE.fullmatch(nonce)):
+                return self._send(400, {"ok": False, "error": "invalid pairing proof format"})
             return self._send(403, {"ok": False, "error": "pairing not active"})
 
-        status, res = session.verify(raw_code, client_ip=ip)
+        status, res = session.verify_proof(
+            proof, nonce, local_ip, local_port, client_ip=ip
+        )
         if status != 200:
             return self._send(status, res)
 
@@ -3956,6 +4188,9 @@ class Handler(BaseHTTPRequestHandler):
                         and isinstance(r_payload.get("deviceToken"), str) and r_payload["deviceToken"]):
                     resp["relayUrl"] = r_payload["relayUrl"]
                     resp["deviceToken"] = r_payload["deviceToken"]
+                    tid = r_payload.get("deviceTokenId")
+                    if type(tid) is int and tid > 0:
+                        paired.add_relay_device_token_id(client_id, tid)
             except Exception as e:
                 log(f"inline relay device-token mint skipped ({type(e).__name__})")
 
@@ -4002,7 +4237,10 @@ class Handler(BaseHTTPRequestHandler):
           4. Non-empty string "id" -> else 400 "invalid device id"
           5. Remove from PairedDevices (in-memory + immediate 0600 atomic write):
              - missing -> 404 "device not found"
-             - removed -> audit-log and return 200 {"ok": true, "id": "<id>"}
+             - removed -> best-effort DELETE /agent/device-tokens/{tid} for
+               stored relayDeviceTokenIds, rotate view_key.json if present,
+               audit-log and return 200 {"ok": true, "id": "<id>",
+               "relayRevoked": bool, "viewLinkInvalidated": bool}
         """
         if self.headers.get(_RELAY_VIA_HDR):
             return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
@@ -4020,10 +4258,53 @@ class Handler(BaseHTTPRequestHandler):
         store = getattr(self.server, "paired_devices", None)
         if store is None:
             return self._send(503, {"ok": False, "error": "pairing store unavailable"})
-        if not store.revoke(dev_id):
+        removed = store.pop(dev_id)
+        if removed is None:
             return self._send(404, {"ok": False, "error": "device not found"})
-        log(f"AUDIT PAIR REVOKE: clientId={dev_id} from {ip}")
-        return self._send(200, {"ok": True, "id": dev_id})
+
+        relay_revoked = False
+        relay_token_ids = removed.get("relayDeviceTokenIds") or []
+        cfg = getattr(self.server, "config", None) or {}
+        if relay_token_ids:
+            if cfg.get("relayEnabled") and _relay_secret() is not None:
+                all_ok = True
+                for tid in relay_token_ids:
+                    try:
+                        try:
+                            ok_r, detail = relay_revoke_device_token(
+                                cfg, tid, timeout=PAIRING_RELAY_REVOKE_TIMEOUT,
+                                agent_id=self._agent_id(),
+                            )
+                        except TypeError:
+                            ok_r, detail = relay_revoke_device_token(cfg, tid)
+                    except Exception as e:
+                        ok_r, detail = False, type(e).__name__
+                    if not ok_r:
+                        all_ok = False
+                        log(f"relay revoke failed for deviceTokenId={tid} "
+                            f"(clientId={dev_id}): {detail}")
+                relay_revoked = all_ok
+            else:
+                log(f"relay revoke skipped for clientId={dev_id} "
+                    f"(relay disabled or unregistered; tokenIds={relay_token_ids})")
+
+        view_link_invalidated = False
+        if _view_key() is not None:
+            try:
+                make_view_key(renew=True)
+                view_link_invalidated = True
+            except OSError as e:
+                log(f"view key rotation failed on revoke (clientId={dev_id}): "
+                    f"{type(e).__name__}")
+
+        log(f"AUDIT PAIR REVOKE: clientId={dev_id} relayRevoked={relay_revoked} "
+            f"viewLinkInvalidated={view_link_invalidated} from {ip}")
+        return self._send(200, {
+            "ok": True,
+            "id": dev_id,
+            "relayRevoked": relay_revoked,
+            "viewLinkInvalidated": view_link_invalidated,
+        })
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -4106,7 +4387,13 @@ class Handler(BaseHTTPRequestHandler):
         if status == 503 and payload.get("error") == "relay not registered yet":
             status = 409
         if status == 201:
-            log(f"AUDIT RELAY-DEVICE-TOKEN deviceTokenId={payload.get('deviceTokenId')} "
+            tid = payload.get("deviceTokenId")
+            dev_id = getattr(self, "_auth_device_id", None)
+            paired = getattr(self.server, "paired_devices", None)
+            if (dev_id is not None and paired is not None
+                    and type(tid) is int and tid > 0):
+                paired.add_relay_device_token_id(dev_id, tid)
+            log(f"AUDIT RELAY-DEVICE-TOKEN deviceTokenId={tid} "
                 f"from {self._client_ip()}")
             return self._send(200, payload)
         return self._send(status, payload)
@@ -5515,6 +5802,34 @@ def relay_revoke(config, token_id):
         return 1
     print(f"Device token {token_id} revoked.")
     return 0
+
+
+def relay_revoke_device_token(config, token_id, timeout=PAIRING_RELAY_REVOKE_TIMEOUT,
+                              agent_id=None):
+    """Best-effort DELETE /agent/device-tokens/{id} (agent-authed) -> (ok, detail).
+    Treats HTTP 200 and 404 as revoked. Never prints or logs any secret."""
+    if type(token_id) is not int or token_id <= 0:
+        return False, "invalid token id"
+    secret = _relay_secret()
+    if secret is None:
+        return False, "relay not registered"
+    relay_url = config.get("relayUrl") if isinstance(config, dict) else None
+    if not isinstance(relay_url, str) or not relay_url:
+        return False, "relayUrl not configured"
+    aid = agent_id if isinstance(agent_id, str) and agent_id else _load_agent_id()
+    try:
+        code, _ = _relay_http(
+            relay_url,
+            "DELETE",
+            f"/agent/device-tokens/{token_id}",
+            {"X-Agent-Id": aid, "Authorization": f"Bearer {secret}"},
+            timeout=timeout,
+        )
+    except (OSError, ValueError) as e:
+        return False, f"relay unreachable ({type(e).__name__})"
+    if code in (200, 404):
+        return True, f"HTTP {code}"
+    return False, f"HTTP {code}"
 
 
 def relay_mint_device_token(config, label="iPhone", timeout=10):

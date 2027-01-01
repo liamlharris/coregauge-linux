@@ -232,6 +232,59 @@ try:
     disk_ids = [d["id"] for d in json.load(open(p1, "r", encoding="utf-8"))["devices"]]
     check("revocation persisted to disk", cid1 not in disk_ids and cid2 in disk_ids)
 
+    # 8b. Optional relayDeviceTokenIds persistence, dedup, match_id, pop, backwards-compat
+    check("match_id returns device id for tok2", store.match_id(tok2) == cid2)
+    check("match_id returns None for unknown token", store.match_id("f" * 64) is None)
+    check("add_relay_device_token_id rejects invalid args",
+          store.add_relay_device_token_id(cid2, True) is False
+          and store.add_relay_device_token_id(cid2, 0) is False
+          and store.add_relay_device_token_id(cid2, -5) is False
+          and store.add_relay_device_token_id(cid2, "7") is False
+          and store.add_relay_device_token_id("missing-id", 7) is False)
+    check("add_relay_device_token_id records first id",
+          store.add_relay_device_token_id(cid2, 7) is True)
+    check("add_relay_device_token_id deduplicates repeat id",
+          store.add_relay_device_token_id(cid2, 7) is True)
+    check("add_relay_device_token_id appends second id",
+          store.add_relay_device_token_id(cid2, 12) is True)
+    reloaded_r = agent.PairedDevices(path=p1, clock=clk.monotonic, wall_clock=clk.wall)
+    rec2_r = [d for d in reloaded_r.list() if d["id"] == cid2][0]
+    check("reloaded device preserves relayDeviceTokenIds [7, 12]",
+          rec2_r.get("relayDeviceTokenIds") == [7, 12])
+    rec2_r["relayDeviceTokenIds"].append(999)
+    check("list() returns defensive copy of relayDeviceTokenIds",
+          [d for d in reloaded_r.list() if d["id"] == cid2][0]["relayDeviceTokenIds"] == [7, 12])
+    popped = reloaded_r.pop(cid2)
+    check("pop() removes device and returns relayDeviceTokenIds without tokenSha256",
+          popped is not None and popped["id"] == cid2
+          and popped["relayDeviceTokenIds"] == [7, 12]
+          and "tokenSha256" not in popped
+          and reloaded_r.match_id(tok2) is None)
+    check("pop() second time returns None", reloaded_r.pop(cid2) is None)
+    # Legacy entry without relayDeviceTokenIds and entry with empty [] both load cleanly
+    compat_path = os.path.join(d1, "compat.json")
+    with open(compat_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "version": 1,
+            "devices": [
+                {
+                    "id": "legacy-1", "label": "Legacy", "tokenSha256": "a" * 64,
+                    "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                    "ip": "192.168.1.10",
+                },
+                {
+                    "id": "empty-2", "label": "EmptyList", "tokenSha256": "b" * 64,
+                    "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                    "ip": "192.168.1.11", "relayDeviceTokenIds": [],
+                },
+            ],
+        }, f)
+    c_store = agent.PairedDevices(path=compat_path, clock=clk.monotonic, wall_clock=clk.wall)
+    check("backwards-compatible loader loads legacy and empty relayDeviceTokenIds",
+          len(c_store.list()) == 2 and c_store.pop("legacy-1")["relayDeviceTokenIds"] == [])
+    # Re-sync store from disk after reloaded_r popped cid2 (leave store consistent for later checks)
+    store = agent.PairedDevices(path=p1, clock=clk.monotonic, wall_clock=clk.wall)
+
     # 9. Unreadable / corrupt files are left strictly untouched
     d3 = os.path.join(_tmpdir, "unreadable")
     os.makedirs(d3)
@@ -246,6 +299,22 @@ try:
                 "id": "abc", "label": "X", "tokenSha256": "not-a-sha256",
                 "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
                 "ip": "127.0.0.1",
+            }]
+        }).encode("utf-8")),
+        ("bad_relay_ids_type.json", json.dumps({
+            "version": 1,
+            "devices": [{
+                "id": "abc", "label": "X", "tokenSha256": "a" * 64,
+                "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                "ip": "127.0.0.1", "relayDeviceTokenIds": "not-a-list",
+            }]
+        }).encode("utf-8")),
+        ("bad_relay_ids_elem.json", json.dumps({
+            "version": 1,
+            "devices": [{
+                "id": "abc", "label": "X", "tokenSha256": "a" * 64,
+                "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                "ip": "127.0.0.1", "relayDeviceTokenIds": [True],
             }]
         }).encode("utf-8")),
     ]:
