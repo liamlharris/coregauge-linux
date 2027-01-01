@@ -5,18 +5,26 @@ live system stats and process/power control over LAN HTTP. The CoreGauge iPhone/
 network client.
 
 - **Base URL**: `http://<host-lan-ip>:8770` (e.g. `192.168.1.100`; port from `config.json`)
-- **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `config.json` (generated on first run). Never commit it. Two
-  exceptions belong to the [browser page](#browser-page-get-): `GET /` itself, and a
-  view-only key that opens `GET /snapshot` and `GET /history`.
-- **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
+- **Auth**: every endpoint EXCEPT `GET /health`, `GET /pair/discover`, and
+  `POST /pair` requires header `X-Pulse-Token: <token>`. The master token lives
+  in `config.json` (generated on first run); per-device scoped tokens minted via
+  [PIN pairing](#pin-pairing) live as SHA-256 hashes in `paired_devices.json`
+  and are accepted wherever the master token is. Never commit either file. Two
+  exceptions belong to the [browser page](#browser-page-get-): `GET /` itself,
+  and a view-only key that opens `GET /snapshot` and `GET /history`.
+- **Errors**: non-2xx responses carry `{"error": "<message>"}` (all `/pair*`
+  routes additionally carry `"ok": false` — `{"ok": false, "error": "<message>"}`,
+  plus integer `remainingAttempts` or `retryAfter` where specified in
+  [PIN pairing](#pin-pairing)). Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown
   process/route, 408 request body stalled mid-upload (connection closed),
-  413 request body over 64 KB (connection closed), 500 the OS power command
+  413 request body over 64 KB (connection closed), 429 pairing rate-limit /
+  cooldown, 500 the OS power command
   could not run, 503 not ready. POST bodies must be JSON objects; arrays,
-  scalars and malformed JSON all get a uniform 400 (checked after auth, before
-  routing — no route info leaks). An empty body means `{}`. Methods other than GET/POST get the stdlib 501 with an HTML body — the JSON error shape above covers GET/POST routes only (the app never sends other methods). That 501 always carries `Connection: close` and the server closes the connection even when the request announced a body (Content-Length or Transfer-Encoding) or pipelined a follow-up: the leftover bytes are never parsed as the next request — the no-desync rule below holds for EVERY verb (pinned by `test_verb_framing.py`). Unauthenticated requests to unknown paths answer 401, not 404 (route existence never leaks to unauthenticated clients; pinned by test_adversarial3.py). Request lines over 64 KB get the stdlib 414; an HTTP/0.9 `GET` (no version line) gets a body-only answer with the connection closed.
+  scalars and malformed JSON all get a uniform 400 (checked after auth on
+  protected routes, before routing — no route info leaks; on `/pair` and
+  `/pair/start`, checked before route logic). An empty body means `{}`. Methods other than GET/POST get the stdlib 501 with an HTML body — the JSON error shape above covers GET/POST routes only (the app never sends other methods). That 501 always carries `Connection: close` and the server closes the connection even when the request announced a body (Content-Length or Transfer-Encoding) or pipelined a follow-up: the leftover bytes are never parsed as the next request — the no-desync rule below holds for EVERY verb (pinned by `test_verb_framing.py`). Unauthenticated requests to unknown paths answer 401, not 404 (route existence never leaks to unauthenticated clients; pinned by test_adversarial3.py). Request lines over 64 KB get the stdlib 414; an HTTP/0.9 `GET` (no version line) gets a body-only answer with the connection closed.
 - **Timeouts / framing**: 30 s socket timeout per request. A body that stalls
   (flaky Wi-Fi) is answered 408 and the connection closed; an idle keep-alive
   connection is closed after 30 s (clients should just reconnect). A 400 for a
@@ -33,8 +41,9 @@ network client.
   never be parsed as the next request (same no-desync rule as the TE refusal).
 - **Update rate (adaptive live/idle)**: a client is "active" when it made an
   authenticated `/snapshot` poll or `/processes/kill` / `/power` call within the
-  last `liveWindowSeconds` (config, default 10 s). `/health` pings do NOT count
-  (monitoring loops must not keep the agent live). While active, the sampler
+  last `liveWindowSeconds` (config, default 10 s). `/health` and `/pair/discover`
+  pings do NOT count
+  (monitoring loops and LAN sweeps must not keep the agent live). While active, the sampler
   refreshes the cached snapshot at ~1 Hz (`sampleIntervalSeconds`). When clients
   are quiet — e.g. the phone app is closed — it collects at most every
   `idleUpdateSeconds` (config, default 60 s): the snapshot keeps being served,
@@ -444,6 +453,239 @@ device without the app can watch this PC on the same network: readings, 1 h /
 
 Pinned by `test_view_page.py`.
 
+## PIN pairing
+
+Additive to v1 (existing `config.json` master tokens and `coregauge://pair?...`
+QR links stay 100% compatible, and the relay requires no changes). Lets a client
+on the same LAN pair with a short-lived 4-digit one-shot PIN and receive its own
+revocable `X-Pulse-Token`.
+
+### Common rules
+
+- **Framing & error envelope**: inherits v1 framing (30 s socket timeout;
+  non-`identity` `Transfer-Encoding` → `400 {"ok": false, "error": "transfer-encoding not supported"}`
+  + close; unparseable/ambiguous `Content-Length` → `400 {"ok": false, "error": "invalid content-length"}`
+  + close; `POST` body > 64 KB → `413 {"ok": false, "error": "body too large"}`
+  + close; stalled/truncated `POST` body → `408 {"ok": false, "error": "request timeout"}`
+  + close; empty `POST` body means `{}`; bad JSON → `400 {"ok": false, "error": "malformed JSON"}`;
+  valid non-object JSON → `400 {"ok": false, "error": "body must be a JSON object"}`).
+  Every error response on `/pair`, `/pair/start`, `/pair/discover`,
+  `/pair/revoke`, and any unknown `/pair/*` path carries `"ok": false`
+  (`{"ok": false, "error": "<message>"}`), with extra integer fields only where
+  documented below (`remainingAttempts`, `retryAfter`).
+- **Relay 403 guard**: all pairing endpoints are strictly LAN-only. Any
+  request arriving over the relay tunnel (carrying the internal
+  `X-CoreGauge-Via-Relay` header injected by the agent's relay dispatcher) is
+  rejected with `403 {"ok": false, "error": "pairing is LAN-only"}`, checked
+  immediately after framing/JSON checks and before route-specific checks.
+- **Never expose the PIN**: the active 4-digit PIN MUST NEVER appear in
+  `GET /pair/discover`, mDNS TXT records, `agent.log`, or stdout audit lines.
+  It is returned only in the `200` body of loopback `POST /pair/start` (and
+  shown directly to the local user).
+- **Client targeting**: clients MUST validate that the target is a LAN host
+  (RFC 1918, loopback, `.local`, CGNAT `100.64/10`, IPv6 link-local/ULA) and
+  MUST NEVER broadcast `POST /pair` or auto-match by code — send `POST /pair`
+  only to a host explicitly chosen by the user.
+
+### GET /pair/discover  (no auth, LAN only)
+
+Unauthenticated probe used by `/24` LAN sweeps and mDNS enrichment to detect
+pairing-capable hosts and whether a PIN session is currently active.
+
+- **Check order**:
+  1. Framing checks (`Transfer-Encoding` → `400`, `Content-Length` → `400`;
+     non-zero `Content-Length` closes the connection).
+  2. Relay guard (`X-CoreGauge-Via-Relay`) → `403 {"ok": false, "error": "pairing is LAN-only"}`.
+  3. Return `200`:
+     ```json
+     {
+       "ok": true,
+       "version": 1,
+       "pcName": "DESKTOP-XXXX",
+       "agentId": "3f2b9c7e-... (uuid4)",
+       "pairing": true,
+       "expiresIn": 114
+     }
+     ```
+- `pairing` is `true` only while an active, unconsumed, unexpired, unlocked PIN
+  session exists; `expiresIn` is `ceil(remaining monotonic seconds)` clamped to
+  `1..120`, or `0` when `pairing` is `false`.
+- **Never exposes the PIN**: `code` is never present in this response.
+- **Idle discipline**: does NOT call `noteClient` / `note_activity()`, so LAN
+  sweeps keep the idle sampler at its 60 s cadence (same rule as `GET /health`).
+- **Legacy fallback**: older v1 agents check `X-Pulse-Token` before routing
+  unknown paths (answering `401`) or return `404`. Clients MUST fall back to
+  `GET /health` whenever `GET /pair/discover` returns `401` or `404`, treating
+  the host as reachable with `pairing: false`.
+
+### POST /pair/start  (X-Pulse-Token auth, loopback only)
+
+Starts or rotates a 120 s one-shot 4-digit PIN session inside the running agent,
+for local GUIs or `python3 agent.py --pair`.
+
+- **Request body**: `{}` or empty body (must be a JSON object).
+- **Check order**:
+  1. Framing + JSON object checks (`400`/`413`/`408`).
+  2. Relay guard (`X-CoreGauge-Via-Relay`) → `403 {"ok": false, "error": "pairing is LAN-only"}`.
+  3. Loopback peer check — peer IP must be `127.0.0.1`, `::1`, or
+     `::ffff:127.0.0.1`, else `403 {"ok": false, "error": "loopback only"}`.
+  4. `X-Pulse-Token` check — master token or any non-revoked scoped token
+     (the browser view-only key is refused), else `401 {"ok": false, "error": "unauthorized"}`
+     (plus `AUDIT 401`).
+  5. Generate a uniform CSPRNG 4-digit ASCII PIN (`0000`–`9999`), replace any
+     existing session with `expiresAt = monotonic_now + 120`, reset
+     `failedAttempts = 0` and clear any active lockout cooldown, audit-log
+     `AUDIT PAIR START from <ip> (expiresIn=120s)` (never the PIN), and return
+     `200`:
+     ```json
+     {"ok": true, "code": "0482", "expiresIn": 120}
+     ```
+     (`503 {"ok": false, "error": "pairing session unavailable"}` if the session
+     object is uninitialized.)
+- **CLI**: `python3 agent.py --pair` reads `config.json`, POSTs `{}` to loopback
+  `/pair/start` with the master token, and prints the 4-digit PIN and 120 s
+  expiry to the terminal (never `agent.log`).
+
+### POST /pair/revoke  (X-Pulse-Token auth, loopback only)
+
+Revokes a paired device by its `clientId` inside the running agent so the
+revoked token stops being accepted immediately (without a file-write race
+against the agent's own `paired_devices.json` flushes).
+
+- **Request body**: `{"id": "<clientId>"}` (JSON object with non-empty string
+  `id`).
+- **Check order**:
+  1. Framing + JSON object checks (`400`/`413`/`408`).
+  2. Relay guard (`X-CoreGauge-Via-Relay`) → `403 {"ok": false, "error": "pairing is LAN-only"}`.
+  3. Loopback peer check — peer IP must be `127.0.0.1`, `::1`, or
+     `::ffff:127.0.0.1`, else `403 {"ok": false, "error": "loopback only"}`.
+  4. `X-Pulse-Token` check — master token or any non-revoked scoped token
+     (the browser view-only key is refused), else `401 {"ok": false, "error": "unauthorized"}`
+     (plus `AUDIT 401`).
+  5. Validate `id` is a non-empty string, else `400 {"ok": false, "error": "invalid device id"}`.
+  6. Remove the entry from `paired_devices` under its lock and flush
+     `paired_devices.json` atomically (`0600`). If not found, return
+     `404 {"ok": false, "error": "device not found"}`; otherwise audit-log
+     `AUDIT PAIR REVOKE: clientId=<id> from <ip>` and return `200`:
+     ```json
+     {"ok": true, "id": "<clientId>"}
+     ```
+     (`503 {"ok": false, "error": "pairing store unavailable"}` if the store is
+     uninitialized.) Local GUIs fall back to editing `paired_devices.json`
+     directly only when the agent is stopped.
+
+### POST /pair  (no auth, LAN only)
+
+Redeems the active 4-digit PIN for a newly minted per-device scoped token.
+
+- **Request body**: `{"code": "0482", "label": "Liam's iPhone"}`
+  - `code` (required string): all whitespace and ASCII hyphens (`-`) are
+    stripped, then the result must match `^[0-9]{4}$` (4 ASCII digits).
+  - `label` (optional string; explicit JSON `null` is treated as omitted):
+    control characters (`< 0x20` and `0x7F..0x9F`) are stripped, whitespace is
+    trimmed, and the string is clamped to 64 characters; omitted or empty falls
+    back to `"Paired Device"`. Any non-string value other than `null` is
+    rejected with `400`.
+- **Check order** (steps 4–6 run atomically under the pairing session lock):
+  1. Framing + JSON object checks (`400`/`413`/`408`).
+  2. Relay guard (`X-CoreGauge-Via-Relay`) → `403 {"ok": false, "error": "pairing is LAN-only"}`.
+  3. Input validation (bad `code` format or non-string `label`) →
+     `400 {"ok": false, "error": "invalid pairing code format"}` (burns NO
+     attempt and leaks no session/cooldown state).
+  4. Cooldown check (`monotonic_now < cooldownUntil`) →
+     `429 {"ok": false, "error": "too many attempts", "retryAfter": <ceil remaining seconds, 1..60>}`.
+  5. Active session check (no active PIN or `monotonic_now >= expiresAt`) →
+     clear session and return `403 {"ok": false, "error": "pairing not active"}`.
+  6. Constant-time 4-byte ASCII comparison (`hmac.compare_digest`) against the
+     active PIN:
+     - **Wrong PIN (attempts 1–4)**: increment `failedAttempts`, return
+       `401 {"ok": false, "error": "invalid pairing code", "remainingAttempts": <5 - failedAttempts>}`
+       (`4`, `3`, `2`, `1` — never `0`).
+     - **Wrong PIN (5th attempt)**: clear the PIN, start a 60 s cooldown
+       (`cooldownUntil = monotonic_now + 60`), audit-log
+       `AUDIT PAIR LOCKOUT from <ip> cooldown=60s` (never the PIN or guessed
+       code), and return `429 {"ok": false, "error": "too many attempts", "retryAfter": 60}`.
+     - **Match**: consume the PIN immediately (one-shot; any subsequent
+       redemption gets `403`), mint a 64-lowercase-hex CSPRNG token (32 random
+       bytes) and a lowercase UUIDv4 `clientId`, persist the SHA-256 hash in
+       `paired_devices.json`, best-effort mint a relay `deviceToken` inline when
+       `relayEnabled` is true and the agent is registered (~3 s timeout,
+       non-fatal on failure), audit-log
+       `AUDIT PAIR ok: clientId=<id> label=<label> from <ip>` (never logging
+       the PIN, token, or `deviceToken`), and return `200`:
+       ```json
+       {
+         "ok": true,
+         "version": 1,
+         "token": "<64 lowercase hex>",
+         "clientId": "<lowercase uuid4>",
+         "pcName": "DESKTOP-XXXX",
+         "agentId": "3f2b9c7e-... (uuid4)",
+         "relayUrl": "https://relay.coregauge.app",
+         "deviceToken": "<64 hex>"
+       }
+       ```
+       `relayUrl` and `deviceToken` are included together only when the inline
+       relay mint succeeded, and omitted together otherwise (helper-only
+       `deviceTokenId` is not forwarded). (`503 {"ok": false, "error": "pairing store unavailable"}`
+       if the store is uninitialized.)
+
+### Rate-limit rules
+
+- Validly formatted wrong PINs count toward a 5-attempt budget for the active
+  session: attempts 1–4 answer `401` with `remainingAttempts` `4`, `3`, `2`, `1`.
+- The 5th wrong attempt clears the active PIN immediately and starts a 60 s
+  lockout cooldown (`429` with `retryAfter: 60`).
+- During cooldown, `GET /pair/discover` reports `pairing: false, expiresIn: 0`,
+  and validly formatted `POST /pair` calls answer `429` with `retryAfter`
+  (preceding the `403` inactive check).
+- After cooldown expires, the PIN remains cleared (`403 "pairing not active"`)
+  until a new session is started.
+- Malformed requests (bad `code` shape, non-string `label`, bad JSON) return
+  `400` and never burn an attempt.
+- Calling loopback `POST /pair/start` replaces the PIN and resets both
+  `failedAttempts` and any active cooldown.
+
+### Scoped tokens (`paired_devices.json`)
+
+- **Location & permissions**: `paired_devices.json` next to `agent.py`
+  (`~/.local/share/pulse-agent/paired_devices.json` when installed), file mode
+  `0600`, git-ignored, written atomically via a `0600` temp file + `fsync` +
+  `os.replace`.
+- **Hash-only schema**: plaintext tokens are NEVER stored on disk — only the
+  lowercase hex `SHA-256` digest of the UTF-8 token string:
+  ```json
+  {
+    "version": 1,
+    "devices": [
+      {
+        "id": "<lowercase uuid4 clientId>",
+        "label": "Liam's iPhone",
+        "tokenSha256": "<64 lowercase hex>",
+        "createdAt": "2026-12-31T20:00:00Z",
+        "lastUsedAt": "2026-12-31T20:05:00Z",
+        "ip": "192.168.1.45"
+      }
+    ]
+  }
+  ```
+- **Preservation**: if an existing `paired_devices.json` is unreadable or
+  corrupt, the agent logs the error and leaves the file untouched (never
+  overwrites or deletes it).
+- **Auth acceptance**: any non-revoked scoped token presented in `X-Pulse-Token`
+  is accepted wherever the master `config.json` token is accepted (`/snapshot`,
+  `/history`, `/processes/kill`, `/power`, `/relay/device-token`, `/view-link`,
+  and loopback `/pair/start` and `/pair/revoke`). The agent hashes the presented token and compares
+  the digest in constant time (`hmac.compare_digest`) across all entries with no
+  early exit; non-ASCII or malformed header values return `401` and never crash.
+- **Usage updates**: `lastUsedAt` and `ip` update in memory on match (relay
+  loopback frames do not overwrite the stored LAN `ip`) and flush to disk at
+  most once every 60 s (plus immediately on add, revoke, or clean shutdown) so
+  1 Hz polling does not churn the disk.
+
+Pinned by `test_pairing_store.py`, `test_pairing_session.py`,
+`test_pairing.py`, and `test_pair_client.py`.
+
 ## LAN discovery (mDNS)
 Optional (`discoveryEnabled`, default on). The agent answers DNS-SD queries for
 `_coregauge._tcp.local` on UDP 5353 of every LAN interface: PTR to
@@ -451,8 +693,9 @@ Optional (`discoveryEnabled`, default on). The agent answers DNS-SD queries for
 with that interface's own address. The SRV host is `coregauge-<agentId prefix>.local`,
 so it never clashes with the system's own `.local` name. If two PCs share a name, the id prefix is added:
 `PC (3f2b)`. Only senders on the same subnet are answered. Nothing beyond the
-name, address and port is announced; the token is still needed for every
-endpoint except `/health`. Pinned by `test_discovery.py`.
+name, address and port is announced (the PIN pairing code MUST NEVER appear in
+mDNS TXT); the token is still needed for every
+endpoint except `/health`, `/pair/discover`, and `/pair`. Pinned by `test_discovery.py`.
 
 ## Relay transport
 
@@ -470,8 +713,8 @@ alert events, absent on older relays); the agent stores it for `/health`
 `relay.premium` and logs `relay: premium active|inactive` on change.
 Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded; the agent adds
 an internal `X-CoreGauge-Via-Relay: 1` to every replayed frame (a frame cannot
-set or clear it) so LAN-only routes such as `/relay/device-token` can refuse
-tunnel traffic. Per-request
+set or clear it) so LAN-only routes such as `/relay/device-token`, `/view-link`,
+and `/pair*` can refuse tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.
