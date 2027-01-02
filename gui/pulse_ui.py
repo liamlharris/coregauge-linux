@@ -1681,18 +1681,23 @@ class CoreGaugeUI:
         if ag.get("installed"):
             lan = core.lan_ip()
             host_for_url = lan or "127.0.0.1"
-            url = f"http://{host_for_url}:{ag.get('port')}"
-            url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            url_lbl = self._label(url, "detail")
-            url_lbl.set_selectable(True)
-            url_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            copy_url = Gtk.Button(label="Copy")
-            copy_url.get_style_context().add_class("btn")
-            copy_url.connect("clicked",
-                             lambda b, t=url: self._copy(t, "LAN address"))
-            url_row.pack_start(url_lbl, True, True, 0)
-            url_row.pack_start(copy_url, False, False, 0)
-            card.pack_start(url_row, False, False, 0)
+            ts_ip = core.tailscale_ip()
+            addresses = [(f"http://{host_for_url}:{ag.get('port')}", "", "LAN address")]
+            if ts_ip:
+                addresses.append((f"http://{ts_ip}:{ag.get('port')}", "Tailscale  ",
+                                  "Tailscale address"))
+            for url, prefix, what in addresses:
+                url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                url_lbl = self._label(prefix + url, "detail")
+                url_lbl.set_selectable(True)
+                url_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                copy_url = Gtk.Button(label="Copy")
+                copy_url.get_style_context().add_class("btn")
+                copy_url.connect("clicked",
+                                 lambda b, t=url, w=what: self._copy(t, w))
+                url_row.pack_start(url_lbl, True, True, 0)
+                url_row.pack_start(copy_url, False, False, 0)
+                card.pack_start(url_row, False, False, 0)
 
             full_tok = str(ag.get("token", ""))
             masked = "\u2022" * 8 + (full_tok[-4:] if full_tok else "")
@@ -1927,7 +1932,49 @@ class CoreGaugeUI:
                 "Agent returned an invalid pairing code.",
             )
             return
+        nonce = self._host_pair_session(state)
         GLib.idle_add(self._host_pair_started, state, seq, code, exp, None)
+        # The agent drops the PIN once it is used, locked or replaced (another
+        # window, `agent.py --pair`). Showing it past that point only earns
+        # the other device a "wrong code", so follow the agent's view of it.
+        end = time.monotonic() + exp
+        while nonce and time.monotonic() < end - 2:
+            time.sleep(1.5)
+            if not state.get("alive") or seq != state.get("req_seq"):
+                return
+            now = self._host_pair_session(state)
+            if now is not None and now != nonce and time.monotonic() < end - 2:
+                GLib.idle_add(self._host_pair_gone, state, seq, bool(now))
+                return
+
+    def _host_pair_session(self, state):
+        """The agent's current pairNonce, "" when no PIN is active, None when
+        the agent did not answer."""
+        try:
+            res = self._host_pair_client(state).pair_discover(timeout=3)
+        except Exception:
+            return None
+        return str(res.get("pairNonce") or "") if res.get("pairing") else ""
+
+    def _host_pair_gone(self, state, seq, replaced):
+        if not state.get("alive") or seq != state.get("req_seq"):
+            return False
+        self._host_pair_clear(state, (
+            "A newer code was started on this PC \u2014 press New code to show one here"
+            if replaced else
+            "That code was used or locked \u2014 press New code for another"))
+        self._refresh_paired_devices(state)
+        return False
+
+    def _host_pair_clear(self, state, text):
+        """Take the PIN off the screen and out of the QR code; say why."""
+        self._host_pair_cancel_timer(state)
+        state["deadline"] = 0.0
+        state["last_shown_sec"] = 0
+        state["pin_lbl"].set_text("\u2014 \u2014 \u2014 \u2014")
+        self._host_pair_update_qr(state, None)
+        _set_colored_text(state["countdown_lbl"], text,
+                          self.theme.color(self.scheme, "warning"))
 
     def _host_pair_update_qr(self, state, code):
         """Sync host pairing URI and QR code with the active /pair/start PIN
@@ -1987,16 +2034,8 @@ class CoreGaugeUI:
             return False
         rem_float = state.get("deadline", 0.0) - time.monotonic()
         if rem_float <= 0:
-            state["deadline"] = 0.0
-            state["last_shown_sec"] = 0
-            pin_lbl.set_text("\u2014 \u2014 \u2014 \u2014")
-            self._host_pair_update_qr(state, None)
-            _set_colored_text(
-                state["countdown_lbl"],
-                "Code expired \u2014 press New code",
-                self.theme.color(self.scheme, "warning"),
-            )
-            state["timer_src"] = None
+            state["timer_src"] = None  # this call is the timer: returning False ends it
+            self._host_pair_clear(state, "Code expired \u2014 press New code")
             return False
         rem = max(1, math.ceil(rem_float))
         if rem != state.get("last_shown_sec"):
