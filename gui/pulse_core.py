@@ -963,26 +963,39 @@ def local_networks():
     return nets
 
 
-def lan_ip():
-    """First private IPv4 of this machine — what a phone would type in."""
+def _own_ipv4():
+    """[(interface, IPv4Address)] of this machine's global IPv4 addresses."""
     try:
         out = subprocess.run(
             ["ip", "-4", "-o", "addr", "show", "scope", "global"],
             capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return []
+    found = []
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 4:
             continue
-        iface, cidr = parts[1], parts[3]
-        if iface.startswith(_SKIP_IFACES):
-            continue
         try:
-            ip = ipaddress.ip_interface(cidr).ip
+            found.append((parts[1], ipaddress.IPv4Interface(parts[3]).ip))
         except ValueError:
             continue
-        if ip.version == 4 and ip.is_private and not ip.is_loopback:
+    return found
+
+
+def lan_ip():
+    """First private IPv4 of this machine — what a phone would type in."""
+    for iface, ip in _own_ipv4():
+        if not iface.startswith(_SKIP_IFACES) and ip.is_private and not ip.is_loopback:
+            return str(ip)
+    return ""
+
+
+def tailscale_ip():
+    """This machine's Tailscale IPv4, or "" — the address to use away from
+    the LAN. An agent installed on it answers there without firewall rules."""
+    for iface, ip in _own_ipv4():
+        if iface.startswith("tailscale") and ip in _CGNAT_V4_NET:
             return str(ip)
     return ""
 

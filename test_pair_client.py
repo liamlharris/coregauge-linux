@@ -14,6 +14,7 @@ import socket
 import sys
 import tempfile
 import threading
+import types
 import time
 import urllib.error
 import urllib.request
@@ -912,6 +913,20 @@ def test_scan_regression_fixes():
           ts_parsed == ["100.66.162.125", "100.73.204.84", "100.120.1.2"], ts_parsed)
     check("parse_tailscale_peers rejects malformed JSON and non-dicts",
           core.parse_tailscale_peers("{bad") == [] and core.parse_tailscale_peers("[]") == [])
+
+    # This PC's own Tailscale address, as shown in Setup
+    addrs = ("2: enp5s0    inet 192.168.1.20/24 brd 192.168.1.255 scope global enp5s0\n"
+             "4: tailscale0    inet 100.101.1.2/32 scope global tailscale0\n")
+    orig_run = core.subprocess.run
+    try:
+        core.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout=addrs, returncode=0)
+        check("tailscale_ip finds the 100.64/10 address, lan_ip still the LAN one",
+              core.tailscale_ip() == "100.101.1.2" and core.lan_ip() == "192.168.1.20",
+              (core.tailscale_ip(), core.lan_ip()))
+        addrs = addrs.splitlines()[0]
+        check("tailscale_ip is empty without Tailscale", core.tailscale_ip() == "")
+    finally:
+        core.subprocess.run = orig_run
 
     # 2. _host_sort_key prefers RFC 1918 IPv4 < ::ffff: RFC 1918 < CGNAT < other IPv4 < IPv6 < hostname
     ordered = sorted(

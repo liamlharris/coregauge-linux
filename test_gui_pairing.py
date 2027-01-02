@@ -253,6 +253,7 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
     orig_local_status = core.local_agent_status
     orig_lan_ip = core.lan_ip
     orig_scan = core.scan_lan_pairable
+    orig_ts_ip = getattr(core, "tailscale_ip", None)
 
     win = None
     ui = None
@@ -271,6 +272,7 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
             "powerDelaySeconds": 10,
         }
         core.lan_ip = lambda: "127.0.0.1"
+        core.tailscale_ip = lambda: "100.101.1.2"
         core.scan_lan_pairable = lambda p=8770, timeout=2.0, **kw: orig_scan(
             port=p, timeout=timeout, hosts=["127.0.0.1"],
         )
@@ -357,6 +359,25 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
               and core.parse_pair_uri(qr_uris[-1])["code"] == active_pin,
               (active_pin, hp.get("pair_uri")))
 
+        # A second window or `agent.py --pair` replaces the PIN: this window must
+        # stop showing the dead one (a client typing it is told "wrong code").
+        core.AgentClient("127.0.0.1", port, master_token).pair_start()
+        check("window: a PIN replaced elsewhere is cleared, with the reason",
+              pump(lambda: core.normalize_code(hp["pin_lbl"].get_text()) is None)
+              and "newer code" in hp["countdown_lbl"].get_text().lower()
+              and hp["timer_src"] is None
+              and "code=" not in hp["pair_uri"],
+              (hp["pin_lbl"].get_text(), hp["countdown_lbl"].get_text()))
+        hp["new_btn"].clicked()
+        check("window: New code works again after that",
+              pump(lambda: hp["new_btn"].get_sensitive()
+                   and core.normalize_code(hp["pin_lbl"].get_text()) is not None),
+              hp["pin_lbl"].get_text())
+        active_pin = core.normalize_code(hp["pin_lbl"].get_text())
+        check("window: the PC's Tailscale address is shown next to its LAN address",
+              any("100.101.1.2:%d" % port in lbl.get_text()
+                  for lbl in _collect_widgets(host_card, Gtk.Label)))
+
         # 2. Client section layout: disclosure collapsed, host starts empty
         check("window: Other ways to connect expander starts collapsed",
               not cp["expander"].get_expanded())
@@ -431,6 +452,10 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
         check("window: 5th wrong code UI shows cooldown retryAfter message",
               ok_cd and "too many wrong attempts" in cd_txt.lower() and "s." in cd_txt,
               cd_txt)
+        check("window: host stops showing a PIN that five wrong tries locked",
+              pump(lambda: core.normalize_code(hp["pin_lbl"].get_text()) is None)
+              and "new code" in hp["countdown_lbl"].get_text().lower(),
+              (hp["pin_lbl"].get_text(), hp["countdown_lbl"].get_text()))
 
         # 4. End-to-end UI pairing: host New code -> client Pair -> saved config -> /snapshot
         hp["new_btn"].clicked()
@@ -463,6 +488,11 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
         ui_snap = core.AgentClient(saved["host"], saved["port"], ui_token).snapshot()
         check("window: saved paired token works on /snapshot",
               core.validate_snapshot(ui_snap) == [])
+
+        check("window: host stops showing a PIN once it was used",
+              pump(lambda: core.normalize_code(hp["pin_lbl"].get_text()) is None)
+              and "used" in hp["countdown_lbl"].get_text().lower(),
+              (hp["pin_lbl"].get_text(), hp["countdown_lbl"].get_text()))
 
         # 5. Host paired-device list shows new client and Revoke button revokes it
         rev_buttons = [
@@ -507,6 +537,7 @@ def _run_window_flows(port, master_token, store_path, cfg_dir):
         core.local_agent_status = orig_local_status
         core.lan_ip = orig_lan_ip
         core.scan_lan_pairable = orig_scan
+        core.tailscale_ip = orig_ts_ip
 
 
 def main():
